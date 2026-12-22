@@ -36,7 +36,8 @@ type returnAnswers struct {
 	Added   map[string]bool `json:"added"`
 	Removed map[string]bool `json:"removed"`
 	Relay   *bool           `json:"relay,omitempty"`
-	// Gone are members revoked, or that resigned, during the wait: an answer that stands.
+	// Gone are members revoked, or that resigned, during the wait: these stand, whatever is
+	// compared.
 	Gone []string `json:"gone"`
 }
 
@@ -48,8 +49,10 @@ func (a returnAnswers) clone() returnAnswers {
 // primaryReturn is a wait: what is to be settled before anything is signed.
 type primaryReturn struct {
 	anchor, stored *Roster
-	self           string // the primary itself, about which nothing is asked
-	answers        returnAnswers
+	// self is this node: started with the network seed, so the primary, whoever the anchor names.
+	// Nothing is asked about it.
+	self    string
+	answers returnAnswers
 }
 
 // returnStart is what a primary that starts on its anchor makes of the roster stored beside it.
@@ -63,49 +66,73 @@ func beginReturn(anchor, stored *Roster, self string, given *returnAnswers) (ret
 	if !anchor.validMoved() {
 		return returnStart{}, invalidError("the anchor is not a valid moved roster")
 	}
-	s := returnStart{lapsed: given, above: versionToPass(stored)}
+	s := returnStart{lapsed: given, above: versionToPass(stored, anchor.Version)}
 	if stored == nil || stored.Problem() != nil || stored.Network != anchor.Network || stored.Version <= anchor.Version ||
 		stored.validMoved() && stored.networkKeyPq() == anchor.networkKeyPq() {
 		return s, nil
 	}
-	w := &primaryReturn{anchor: anchor, stored: stored, self: self, answers: returnAnswers{
-		Version: stored.Version, Added: map[string]bool{}, Removed: map[string]bool{}, Gone: []string{},
-	}}
+	answers := returnAnswers{Version: stored.Version}
 	if given != nil && given.Version == stored.Version {
-		s.lapsed = nil
-		// Each is taken by the same rules as when it was given.
-		var err error
-		for _, id := range given.Gone {
-			if w, err = w.leave(id); err != nil {
-				return returnStart{}, err
-			}
-		}
-		for _, q := range w.open() {
-			var yes, ok bool
-			switch q.kind {
-			case questionAdded:
-				yes, ok = given.Added[q.member.ID]
-			case questionRemoved:
-				yes, ok = given.Removed[q.member.ID]
-			case questionRelay:
-				if ok = given.Relay != nil; ok {
-					yes = *given.Relay
-				}
-			}
-			if !ok {
-				continue
-			}
-			if w, err = w.answer(q, yes); err != nil {
-				return returnStart{}, err
-			}
-		}
+		s.lapsed, answers = nil, *given
+	}
+	w, err := compareReturn(anchor, stored, self, answers)
+	if err != nil {
+		return returnStart{}, err
 	}
 	s.waiting = w
 	return s, nil
 }
 
+// compareReturn is the comparison with answers given before, at an earlier start or beside an
+// older anchor. One about a difference that is gone falls away; gone never does. They are weighed
+// once, all together: if they no longer fit, the additions among them are open again.
+func compareReturn(anchor, stored *Roster, self string, given returnAnswers) (*primaryReturn, error) {
+	w := &primaryReturn{anchor: anchor, stored: stored, self: self, answers: returnAnswers{
+		Version: given.Version, Added: map[string]bool{}, Removed: map[string]bool{}, Gone: []string{},
+	}}
+	for _, id := range given.Gone {
+		if id != self && !slices.Contains(w.answers.Gone, id) {
+			w.answers.Gone = append(w.answers.Gone, id)
+		}
+	}
+	for _, q := range w.questions() {
+		if slices.Contains(w.answers.Gone, q.member.ID) {
+			continue
+		}
+		switch q.kind {
+		case questionAdded:
+			if yes, ok := given.Added[q.member.ID]; ok {
+				w.answers.Added[q.member.ID] = yes
+			}
+		case questionRemoved:
+			if yes, ok := given.Removed[q.member.ID]; ok {
+				w.answers.Removed[q.member.ID] = yes
+			}
+		case questionRelay:
+			w.answers.Relay = given.Relay
+		}
+	}
+	size, err := w.soFar().fullSize()
+	if err == nil && size > MaxRosterBytes {
+		maps.DeleteFunc(w.answers.Added, func(_ string, yes bool) bool { return yes })
+		size, err = w.soFar().fullSize()
+	}
+	if err != nil {
+		return nil, invalidError(err.Error())
+	}
+	if size > MaxRosterBytes && w.answers.Relay != nil && *w.answers.Relay {
+		// Beside a newer anchor with more members a long relay URL may not fit either.
+		w.answers.Relay = nil
+	}
+	return w, nil
+}
+
 func (w *primaryReturn) questions() []returnQuestion {
 	var out []returnQuestion
+	// Beside an anchor as new as itself the stored roster asks nothing: only its number is passed.
+	if w.stored.Version <= w.anchor.Version {
+		return out
+	}
 	for _, m := range w.stored.Members {
 		if m.ID != w.self && w.anchor.member(m.ID) == nil {
 			out = append(out, returnQuestion{kind: questionAdded, member: plainEntry(m)})
@@ -158,8 +185,8 @@ func (w *primaryReturn) soFar() *Roster {
 	return r
 }
 
-// answer takes an answer. One that takes the roster past its limit is refused, roster-full, and
-// the question stands.
+// answer takes an answer, or takes one anew. One that takes the roster past its limit is refused,
+// roster-full, and not kept: an addition may fit once a removal is confirmed.
 func (w *primaryReturn) answer(q returnQuestion, yes bool) (*primaryReturn, error) {
 	if !slices.ContainsFunc(w.questions(), q.same) {
 		return nil, invalidError("nothing of the kind is asked")
@@ -191,27 +218,31 @@ func (w *primaryReturn) answer(q returnQuestion, yes bool) (*primaryReturn, erro
 	return &next, nil
 }
 
-// leave takes a revocation asked of the primary while it waits as the answer for that id.
+// leave takes a revocation asked of the primary while it waits: at once, and as the answer if one
+// is asked for about that id.
 func (w *primaryReturn) leave(id string) (*primaryReturn, error) {
+	if slices.Contains(w.answers.Gone, id) {
+		return w, nil
+	}
 	if id == w.self {
 		return nil, invalidError("the primary does not remove itself")
 	}
 	if w.anchor.member(id) == nil && w.stored.member(id) == nil {
 		return nil, invalidError(id + " is not a member")
 	}
-	if slices.Contains(w.answers.Gone, id) {
-		return w, nil
-	}
 	next := *w
 	next.answers = w.answers.clone()
 	next.answers.Gone = append(next.answers.Gone, id)
+	// In place of any answer given about it before.
+	delete(next.answers.Added, id)
+	delete(next.answers.Removed, id)
 	return &next, nil
 }
 
-// resign takes a resign that came inside from's own session as the answer for that id; nil when it
-// is not taken.
+// resign takes a resign that came inside from's own session; nil when it is not taken. It leaves
+// every open question open, for sessions are held only with ids that both rosters list.
 func (w *primaryReturn) resign(from string, body []byte) *primaryReturn {
-	if !w.sessionWith(from) || !w.anchor.resignHolds(from, body) {
+	if from == w.self || !w.sessionWith(from) || !w.anchor.resignHolds(from, body) {
 		return nil
 	}
 	next, err := w.leave(from)
@@ -237,12 +268,54 @@ func (w *primaryReturn) settle(s *quantumSigner, now int64) (*Roster, error) {
 	if err := s.check(w.anchor); err != nil {
 		return nil, err
 	}
-	return signAs(s, w.anchor, w.soFar(), "", versionToPass(w.stored), now)
+	return signAs(s, w.anchor, w.soFar(), "", versionToPass(w.stored, w.anchor.Version), now)
 }
 
-// settledBy reports whether a roster that arrives settles the questions: another holder of the
-// network seed signed it.
-func (w *primaryReturn) settledBy(r *Roster) bool {
-	return r.validMoved() && r.Network == w.anchor.Network && r.networkKeyPq() == w.anchor.networkKeyPq() &&
-		r.Version > w.anchor.Version && r.Version > w.stored.Version
+// arrivalOutcome is what a roster that arrives during the wait does (13.6).
+type arrivalOutcome string
+
+const (
+	// Not a valid moved roster of this network's keys, or not newer than the anchor.
+	arrivalNotBelieved arrivalOutcome = "not-believed"
+	// It settles the questions, and is the anchor and the roster now.
+	arrivalSettles arrivalOutcome = "settles"
+	// It is the anchor from now on, and that alone. With no question left open, settle signs.
+	arrivalNewAnchor arrivalOutcome = "new-anchor"
+	// This node is the primary no more. It signs nothing, and hands what is left to its application.
+	arrivalPrimaryNoMore arrivalOutcome = "primary-no-more"
+)
+
+type returnArrival struct {
+	outcome arrivalOutcome
+	waiting *primaryReturn // new-anchor
+	// settles: the members revoked or resigned in the wait that the roster lists. The next one is
+	// signed without those in remove at once; those in unsigned it lists while it names another
+	// primary, so this node does not sign that.
+	remove, unsigned []string
+	// primary-no-more: the questions left open, and all who were revoked or resigned.
+	open []returnQuestion
+	gone []string
+}
+
+func (w *primaryReturn) arrives(r *Roster) (returnArrival, error) {
+	if !r.validMoved() || r.Network != w.anchor.Network || r.networkKeyPq() != w.anchor.networkKeyPq() || r.Version <= w.anchor.Version {
+		return returnArrival{outcome: arrivalNotBelieved}, nil
+	}
+	named := r.Primary == w.self
+	// A node about to claim (section 3.1) goes on under another primary, as long as it is a member.
+	if !named && (w.anchor.Primary == w.self || r.member(w.self) == nil) {
+		return returnArrival{outcome: arrivalPrimaryNoMore, open: w.open(), gone: slices.Clone(w.answers.Gone)}, nil
+	}
+	if r.Version > w.stored.Version || countsAsForged(w.stored.Version, w.anchor.Version) {
+		still := slices.DeleteFunc(slices.Clone(w.answers.Gone), func(id string) bool { return r.member(id) == nil })
+		if named {
+			return returnArrival{outcome: arrivalSettles, remove: still}, nil
+		}
+		return returnArrival{outcome: arrivalSettles, unsigned: still}, nil
+	}
+	next, err := compareReturn(r, w.stored, w.self, w.answers)
+	if err != nil {
+		return returnArrival{}, err
+	}
+	return returnArrival{outcome: arrivalNewAnchor, waiting: next}, nil
 }

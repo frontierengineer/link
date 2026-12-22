@@ -201,9 +201,11 @@ func TestQuantumRelayVectors(t *testing.T) {
 	for _, rc := range q.Relay {
 		t.Run(rc.Name, func(t *testing.T) {
 			t.Parallel()
-			h := start(t, nil)
+			h := (*harness)(nil)
 			connected := map[int]*client{}
-			if rc.Held != "" {
+			if rc.Compact {
+				h = q.compactAt(t, rc.Held)
+			} else if h = start(t, nil); rc.Held != "" {
 				q.connect(h, 0, rc.Held, vectors.ProofOwn).ws.Close()
 				waitUntil(t, func() bool { return h.s.connectedTo(q.network) == 0 })
 			}
@@ -255,6 +257,9 @@ func TestQuantumRelayVectors(t *testing.T) {
 				other.quiet(50 * time.Millisecond)
 			}
 			waitUntil(t, func() bool { return h.s.heldVersion(q.network) == rc.After })
+			if got := h.s.held(q.network); rc.Compact && (got == "full") != rc.Restored {
+				t.Errorf("then holds %s", got)
+			}
 		})
 	}
 }
@@ -544,6 +549,11 @@ func TestQuantumCostOfUnauthenticatedRegistration(t *testing.T) {
 	try("another networkKeyPq", 0, 4007, 3, "moved 6, another networkKeyPq, node 3 added", own, nil)
 	try("the network's key, signaturePq altered", 1, 4007, 3, "moved 6, signaturePq altered, node 3 added", own, nil)
 	try("a recorded member", 1, 0, 1, "moved 5", own, nil)
+	// Bringing the compact record's roster back costs one, and then no more.
+	compact := q.compactAt(t, "moved 5")
+	h = compact
+	try("a compact record restored by its roster", 1, 0, 2, "moved 5", own, nil)
+	try("the same roster again", 0, 0, 2, "moved 5", own, nil)
 	if base != 2 {
 		t.Errorf("a first registration of a recorded member took %d verifications, want 2", base)
 	}

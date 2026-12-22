@@ -105,7 +105,8 @@ The relay is meant to be thin: bandwidth should be the only thing that limits it
   network key is set aside: never adopted, closing nobody. A member the roster records proves its
   own ML-DSA key when it registers. Go's `crypto/mldsa` verifies, holding no lock, and only for a
   register whose Ed25519 signature, time and roster already hold: at most once for the roster and
-  once for the member. A node whose register had a `key` is told why it is closed
+  once for the member. A moved roster takes the place of its own compact record only if its ML-DSA
+  signature verifies too. A node whose register had a `key` is told why it is closed
   (`internal/relay/farewell.go`); any other is served and closed as before.
 
 `LINK_TEST_NO_PARK=1 go test ./internal/relay` runs the suite with a reader goroutine per

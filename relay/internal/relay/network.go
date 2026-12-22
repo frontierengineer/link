@@ -352,6 +352,7 @@ type judgement struct {
 	effective *link.Roster // nil: the relay has none to go by
 	adopt     bool         // effective is the presented roster, newer than the relay's
 	aside     bool         // the presented roster is set aside
+	restore   bool         // effective is the presented roster, which the relay's compact record was cut from
 	member    bool         // effective lists the node
 	proven    bool
 	// An ML-DSA verification the judgement turns on, to be made before it is asked for again.
@@ -379,6 +380,14 @@ func (s *Server) judge(reg *registration, held *link.Roster) (j judgement) {
 			j.effective = held
 		} else {
 			j.effective, j.adopt = p.Roster, true
+		}
+	case p.Version == held.Version && held.Raw == nil && p.matches(held):
+		if held.Moved != nil && p.pq == unverified {
+			j.verify = func() { s.verifyRoster(p) }
+			return j
+		}
+		if j.effective = held; held.Moved == nil || p.pq == holds {
+			j.effective, j.restore = p.Roster, true
 		}
 	default:
 		j.effective = held
@@ -472,8 +481,8 @@ func (c *conn) admit(reg *registration, now time.Time) bool {
 		evict, demoted = n.adoptLocked(j.effective, s.mono())
 	case p == nil || p.Version < n.roster.Version:
 		sent = n.roster.Raw // none from a compact record: the member learns it from its peers
-	case p.Version == n.roster.Version && n.roster.Raw == nil && restores(p, n.roster):
-		n.roster = p.Roster // the roster the compact record was cut from, back whole
+	case j.restore:
+		n.roster = j.effective
 	}
 	admitted := j.member && j.proven
 	var old *conn
@@ -527,10 +536,11 @@ func closeEvicted(evict []*conn, r *link.Roster) {
 	}
 }
 
-// restores reports whether p, of the same version, may take the place of the compact record rec:
-// the same member ids, the same ML-DSA digests.
-func restores(p *presented, rec *link.Roster) bool {
-	return !p.Malformed() && sameMembers(p.Roster, rec) && p.Moved.Same(rec.Moved)
+// matches reports whether p, of the same version, says all that the compact record rec does: the
+// same primary, member ids and ML-DSA digests. It takes the place of a moved one only if its
+// signaturePq verifies too: the rest of it, its relay above all, is in no record.
+func (p *presented) matches(rec *link.Roster) bool {
+	return !p.Malformed() && p.Primary == rec.Primary && sameMembers(p.Roster, rec) && p.Moved.Same(rec.Moved)
 }
 
 // sameMembers reports whether a and b list the same member ids (both are sorted by id).

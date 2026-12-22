@@ -6,9 +6,11 @@
 import { InvalidError, RosterFullError } from './errors.js';
 import {
   checkSigner,
+  countsAsForged,
   fullSize,
   isValidMoved,
   networkKeyPqOf,
+  plainEntry,
   resignHolds,
   signAs,
   versionAfter,
@@ -34,7 +36,7 @@ export interface ReturnAnswers {
   added: Record<string, boolean>;
   removed: Record<string, boolean>;
   relay?: boolean;
-  /** Members revoked, or that resigned, during the wait: an answer that stands. */
+  /** Members revoked, or that resigned, during the wait: these stand, whatever is compared. */
   gone: string[];
 }
 
@@ -42,7 +44,7 @@ export interface Return {
   readonly anchor: QuantumRoster;
   readonly stored: Roster;
   readonly answers: ReturnAnswers;
-  /** The primary itself, about which nothing is asked. */
+  /** This node: started with the network seed, so the primary, whoever the anchor names. Nothing is asked about it. */
   readonly self: string;
 }
 
@@ -55,13 +57,13 @@ export interface ReturnStart {
   above: number;
 }
 
-const plainEntry = (m: RosterMember): RosterMember => ({ id: m.id, ed25519: m.ed25519, x25519: m.x25519 });
 const listed = (r: Roster, id: string) => r.members.some((m) => m.id === id);
+const said = (o: Record<string, boolean>, id: string, yes: boolean) => Object.hasOwn(o, id) && o[id] === yes;
 
 /** What a primary that starts on its anchor makes of the roster stored beside it. */
 export function beginReturn(anchor: QuantumRoster, stored: unknown, self: string, given: ReturnAnswers | null = null): ReturnStart {
   if (!isValidMoved(anchor)) throw new InvalidError('the anchor is not a valid moved roster');
-  const above = versionToPass(stored);
+  const above = versionToPass(stored, anchor.version);
   const compared =
     rosterProblem(stored) === null &&
     (stored as Roster).network === anchor.network &&
@@ -70,20 +72,33 @@ export function beginReturn(anchor: QuantumRoster, stored: unknown, self: string
   if (!compared) return { waiting: null, lapsed: given, above };
   const version = (stored as Roster).version;
   const current = given !== null && given.version === version;
-  let waiting: Return = { anchor, stored: stored as Roster, self, answers: { version, added: {}, removed: {}, gone: [] } };
-  if (current) {
-    // Each is taken by the same rules as when it was given.
-    for (const id of given.gone) waiting = leaveDuringReturn(waiting, id);
-    for (const q of openQuestions(waiting)) {
-      const yes = q.kind === 'relay' ? given.relay : Object.hasOwn(given[q.kind], q.id) ? given[q.kind][q.id] : undefined;
-      if (typeof yes === 'boolean') waiting = answerReturn(waiting, q, yes);
-    }
+  const answers = current ? given : { version, added: {}, removed: {}, gone: [] };
+  return { waiting: compare(anchor, stored as Roster, self, answers), lapsed: current ? null : given, above };
+}
+
+/**
+ * The comparison with answers given before, at an earlier start or beside an older anchor. One
+ * about a difference that is gone falls away; `gone` never does. They are weighed once, all
+ * together: if they no longer fit, the additions among them are open again.
+ */
+function compare(anchor: QuantumRoster, stored: Roster, self: string, given: ReturnAnswers): Return {
+  const answers: ReturnAnswers = { version: given.version, added: {}, removed: {}, gone: [...new Set(given.gone)].filter((id) => id !== self) };
+  const r: Return = { anchor, stored, self, answers };
+  for (const q of allQuestions(r)) {
+    if (q.kind === 'relay') {
+      if (typeof given.relay === 'boolean') answers.relay = given.relay;
+    } else if (!answers.gone.includes(q.id) && (said(given[q.kind], q.id, true) || said(given[q.kind], q.id, false))) answers[q.kind][q.id] = given[q.kind][q.id]!;
   }
-  return { waiting, lapsed: current ? null : given, above };
+  if (sizeSoFar(r) > MAX_ROSTER_BYTES) for (const id of Object.keys(answers.added)) if (answers.added[id]) delete answers.added[id];
+  // Beside a newer anchor with more members a long relay URL may not fit either.
+  if (answers.relay && sizeSoFar(r) > MAX_ROSTER_BYTES) delete answers.relay;
+  return r;
 }
 
 function allQuestions(r: Return): ReturnQuestion[] {
   const out: ReturnQuestion[] = [];
+  // Beside an anchor as new as itself the stored roster asks nothing: only its number is passed.
+  if (r.stored.version <= r.anchor.version) return out;
   for (const m of r.stored.members) if (m.id !== r.self && !listed(r.anchor, m.id)) out.push({ kind: 'added', id: m.id, member: plainEntry(m) });
   for (const m of r.anchor.members) if (m.id !== r.self && !listed(r.stored, m.id)) out.push({ kind: 'removed', id: m.id, member: plainEntry(m) });
   // A placed network is never unplaced (section 3.2), so a stored roster without a relay asks nothing.
@@ -101,41 +116,47 @@ export function openQuestions(r: Return): ReturnQuestion[] {
 /** The members and relay the answers so far give; a member whose removal is not confirmed counts. */
 function settledSoFar(r: Return): { members: QuantumMember[]; relay: string } {
   const { added, removed, relay, gone } = r.answers;
-  const yes = (o: Record<string, boolean>, id: string) => Object.hasOwn(o, id) && o[id] === true;
   return {
     members: [
-      ...r.anchor.members.filter((m) => !gone.includes(m.id) && !yes(removed, m.id)),
+      ...r.anchor.members.filter((m) => !gone.includes(m.id) && !said(removed, m.id, true)),
       // Without any pq it carried: it enrols.
-      ...r.stored.members.filter((m) => !gone.includes(m.id) && !listed(r.anchor, m.id) && yes(added, m.id)).map(plainEntry),
+      ...r.stored.members.filter((m) => !gone.includes(m.id) && !listed(r.anchor, m.id) && said(added, m.id, true)).map(plainEntry),
     ],
     relay: relay === true ? r.stored.relay : r.anchor.relay,
   };
 }
 
-/** Takes an answer. One that takes the roster past its limit is refused (RosterFullError), and the question stands. */
+const sizeSoFar = (r: Return) => fullSize({ ...r.anchor, ...settledSoFar(r) });
+
+/**
+ * Takes an answer, or takes one anew. One that takes the roster past its limit is refused
+ * (RosterFullError) and not kept: an addition may fit once a removal is confirmed.
+ */
 export function answerReturn(r: Return, q: ReturnQuestion, yes: boolean): Return {
   const asked = allQuestions(r).some((x) => x.kind === q.kind && (x.kind === 'relay' || x.id === (q as { id: string }).id));
   if (!asked) throw new InvalidError('nothing of the kind is asked');
   if (q.kind !== 'relay' && r.answers.gone.includes(q.id)) throw new InvalidError(`${q.id} is revoked or has resigned already`);
   const answers = q.kind === 'relay' ? { ...r.answers, relay: yes } : { ...r.answers, [q.kind]: { ...r.answers[q.kind], [q.id]: yes } };
   const next: Return = { ...r, answers };
-  const size = fullSize({ ...r.anchor, ...settledSoFar(next) });
-  const before = fullSize({ ...r.anchor, ...settledSoFar(r) });
-  if (size > MAX_ROSTER_BYTES && size > before) throw new RosterFullError(size);
+  const size = sizeSoFar(next);
+  if (size > MAX_ROSTER_BYTES && size > sizeSoFar(r)) throw new RosterFullError(size);
   return next;
 }
 
-/** A revocation asked of the primary while it waits: the answer for that id. */
+/** A revocation asked of the primary while it waits: taken at once, and the answer if one is asked for about that id. */
 export function leaveDuringReturn(r: Return, id: string): Return {
+  if (r.answers.gone.includes(id)) return r;
   if (id === r.self) throw new InvalidError('the primary does not remove itself');
   if (!listed(r.anchor, id) && !listed(r.stored, id)) throw new InvalidError(`${id} is not a member`);
-  if (r.answers.gone.includes(id)) return r;
-  return { ...r, answers: { ...r.answers, gone: [...r.answers.gone, id] } };
+  // In place of any answer given about it before.
+  const without = ({ [id]: _said, ...rest }: Record<string, boolean>) => rest;
+  return { ...r, answers: { ...r.answers, added: without(r.answers.added), removed: without(r.answers.removed), gone: [...r.answers.gone, id] } };
 }
 
-/** A `resign` that came inside `from`'s own session: the answer for that id, or `null`, not taken. */
+/** A `resign` that came inside `from`'s own session, or `null`, not taken. It leaves every open
+ * question open, for sessions are held only with ids that both rosters list. */
 export function resignDuringReturn(r: Return, from: string, json: string): Return | null {
-  return sessionDuringReturn(r, from) && resignHolds(r.anchor, from, json) ? leaveDuringReturn(r, from) : null;
+  return from !== r.self && sessionDuringReturn(r, from) && resignHolds(r.anchor, from, json) ? leaveDuringReturn(r, from) : null;
 }
 
 /** Whether the primary holds sessions with `id` while it waits. */
@@ -148,16 +169,43 @@ export function settleReturn(r: Return, signer: QuantumSigner, now: number): Qua
   if (openQuestions(r).length > 0) return null;
   if (signer.identity.identity.id !== r.self) throw new InvalidError('this node is not the primary');
   checkSigner(r.anchor, signer);
-  return signAs(signer, r.anchor, { ...settledSoFar(r), version: versionAfter(r.anchor.version, versionToPass(r.stored)), now });
+  return signAs(signer, r.anchor, {
+    ...settledSoFar(r),
+    version: versionAfter(r.anchor.version, versionToPass(r.stored, r.anchor.version)),
+    now,
+  });
 }
 
-/** Whether a roster that arrives settles the questions: another holder of the network seed signed it. */
-export function settlesReturn(r: Return, candidate: unknown): candidate is QuantumRoster {
-  return (
+/** What a roster that arrives during the wait does (13.6). */
+export type ReturnArrival =
+  /** Not a valid moved roster of this network's keys, or not newer than the anchor. */
+  | { outcome: 'not-believed' }
+  /**
+   * It settles the questions, and is the anchor and the roster now. `remove`: members revoked or
+   * resigned in the wait that it lists; the next roster is signed without them at once. `unsigned`:
+   * those it lists while it names another primary, which this node therefore does not sign.
+   */
+  | { outcome: 'settles'; roster: QuantumRoster; remove: string[]; unsigned: string[] }
+  /** It is the anchor from now on, and that alone. With no question left open, settleReturn signs. */
+  | { outcome: 'new-anchor'; waiting: Return }
+  /** This node is the primary no more. It signs nothing, and hands these to its application. */
+  | { outcome: 'primary-no-more'; roster: QuantumRoster; open: ReturnQuestion[]; gone: string[] };
+
+export function arrivesDuringReturn(r: Return, candidate: unknown): ReturnArrival {
+  const believed =
     isValidMoved(candidate) &&
     candidate.network === r.anchor.network &&
     candidate.networkKeyPq === r.anchor.networkKeyPq &&
-    candidate.version > r.anchor.version &&
-    candidate.version > r.stored.version
-  );
+    candidate.version > r.anchor.version;
+  if (!believed) return { outcome: 'not-believed' };
+  const named = candidate.primary === r.self;
+  // A node about to claim (section 3.1) goes on under another primary, as long as it is a member.
+  if (!named && (r.anchor.primary === r.self || !listed(candidate, r.self))) {
+    return { outcome: 'primary-no-more', roster: candidate, open: openQuestions(r), gone: r.answers.gone };
+  }
+  if (candidate.version > r.stored.version || countsAsForged(r.stored.version, r.anchor.version)) {
+    const still = r.answers.gone.filter((id) => listed(candidate, id));
+    return { outcome: 'settles', roster: candidate, remove: named ? still : [], unsigned: named ? [] : still };
+  }
+  return { outcome: 'new-anchor', waiting: compare(candidate, r.stored, r.self, r.answers) };
 }

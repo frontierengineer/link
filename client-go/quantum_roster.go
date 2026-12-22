@@ -26,6 +26,8 @@ const (
 	mldsaSignatureBytes = 3309
 
 	maxVersion = 1<<53 - 1
+	// versionReach is how far above the anchor a stored version is still taken for an old build's.
+	versionReach = 1 << 32
 	// relayRoom is the room every roster keeps for a relay URL.
 	relayRoom = 213
 	// entryFullBytes is what one entry with no field but the protocol's adds to the full size.
@@ -55,11 +57,6 @@ func with(m map[string]any, key string, v any) map[string]any {
 
 func (m RosterMember) withPq(pq string) RosterMember {
 	m.extra = with(m.extra, fieldPq, pq)
-	return m
-}
-
-func (m RosterMember) withoutPq() RosterMember {
-	m.extra = with(m.extra, fieldPq, nil)
 	return m
 }
 
@@ -199,8 +196,10 @@ func (r *Roster) fits() error {
 }
 
 // overLimit is how many members must go before the network can move: 0 when it fits already.
+// Counted for the roster the primary would sign, so of an unmoved one without the fields that are
+// left out.
 func (r *Roster) overLimit() (int, error) {
-	size, err := r.fullSize()
+	size, err := r.carriedOver().fullSize()
 	if err != nil || size <= MaxRosterBytes {
 		return 0, err
 	}
@@ -214,6 +213,28 @@ type quantumSigner struct {
 	identity *quantumIdentity
 	network  *quantumNetworkKey
 	source   quantumSource // nil: hedged signatures
+}
+
+// hasRoom reports whether the network has room for one more member: without it a primary opens no
+// pairing code (13.7).
+func (r *Roster) hasRoom() (bool, error) {
+	size, err := r.carriedOver().fullSize()
+	return err == nil && size+entryFullBytes <= MaxRosterBytes, err
+}
+
+// carriedOver is what of r goes into the roster after it (13.3): of a moved one everything, its
+// fields this document does not define included; of an unmoved one those section 3 defines and no
+// more, for a classical key alone vouches for the rest.
+func (r *Roster) carriedOver() *Roster {
+	c := r.Clone()
+	if r.moved() {
+		return c
+	}
+	c.extra = nil
+	for i, m := range c.Members {
+		c.Members[i] = plainEntry(m)
+	}
+	return c
 }
 
 // signBody signs r with one key when it is unmoved, and with both when it has networkKeyPq:
@@ -255,13 +276,19 @@ func sortMembers(ms []RosterMember) {
 	slices.SortFunc(ms, func(a, b RosterMember) int { return cmp.Compare(a.ID, b.ID) })
 }
 
-// versionToPass is the version a roster gives, for the next one to pass (13.6). One of 2^53 - 1
-// can only be forged, and nothing could be numbered above it.
-func versionToPass(r *Roster) int64 {
-	if r == nil || r.Version < 1 || r.Version >= maxVersion {
+// countsAsForged reports whether a stored version counts as forged beside the anchor's: more than
+// 2^32 above it, or 2^53 - 1 (13.6).
+func countsAsForged(version, anchor int64) bool {
+	return version >= maxVersion || version-anchor > versionReach
+}
+
+// versionToPass is the version the stored roster gives, for the next one to pass (13.6): 0 when it
+// gives none, or one that counts as forged.
+func versionToPass(stored *Roster, anchor int64) int64 {
+	if stored == nil || stored.Version < 1 || countsAsForged(stored.Version, anchor) {
 		return 0
 	}
-	return r.Version
+	return stored.Version
 }
 
 func versionAfter(a, b int64) (int64, error) {
@@ -273,8 +300,8 @@ func versionAfter(a, b int64) (int64, error) {
 }
 
 // signAs signs next, whose members and relay are set, as the roster after prev, by the rules
-// every roster a new primary signs keeps (13.3). A pq in an entry of next counts if prev is moved,
-// or if the member is joining now.
+// every roster a new primary signs keeps (13.3). What prev may not hand on when it is unmoved, a pq
+// in an entry above all, does not count in next either, but for the pq of a member joining now.
 func signAs(s *quantumSigner, prev, next *Roster, joining string, above, now int64) (*Roster, error) {
 	self := s.identity.ID()
 	version, err := versionAfter(prev.Version, above)
@@ -286,9 +313,10 @@ func signAs(s *quantumSigner, prev, next *Roster, joining string, above, now int
 	n.extra = with(n.extra, fieldNetworkKeyPq, s.network.networkKeyPq)
 	n.extra = with(n.extra, fieldSignaturePq, nil)
 	if !prev.moved() {
+		n.extra = map[string]any{fieldNetworkKeyPq: s.network.networkKeyPq}
 		for i, m := range n.Members {
 			if m.ID != joining {
-				n.Members[i] = m.withoutPq()
+				n.Members[i] = plainEntry(m)
 			}
 		}
 	}
@@ -305,9 +333,9 @@ func signAs(s *quantumSigner, prev, next *Roster, joining string, above, now int
 	if !prev.moved() {
 		// Too big to move until members are removed: signed as section 3 has it.
 		if err := n.fits(); errors.Is(err, ErrRosterFull) {
-			n.extra = with(n.extra, fieldNetworkKeyPq, nil)
+			n.extra = nil
 			for i, m := range n.Members {
-				n.Members[i] = m.withoutPq()
+				n.Members[i] = plainEntry(m)
 			}
 		} else if err != nil {
 			return nil, err
@@ -333,7 +361,7 @@ type changeKind int
 
 const (
 	changeAdd    changeKind = iota // a member paired or admitted, with its pq digest
-	changeRemove                   // a member removed
+	changeRemove                   // members revoked, resigned or expired, several at once if they go together (13.5.1)
 	changeRecord                   // members that enrolled (13.5), several at once if they came together
 	changeClaim                    // this node becomes the primary (section 3.1)
 	changeMove                     // nothing but moving the network: what a primary does when it starts
@@ -342,7 +370,7 @@ const (
 type rosterChange struct {
 	kind   changeKind
 	member RosterMember      // changeAdd
-	id     string            // changeRemove
+	ids    []string          // changeRemove
 	record map[string]string // changeRecord: pq digest by id
 }
 
@@ -381,19 +409,25 @@ func quantumNext(prev *Roster, c rosterChange, s *quantumSigner, now, above int6
 		if prev.member(entry.ID) != nil {
 			return nil, invalidError(entry.ID + " is a member already")
 		}
+		next = prev.carriedOver()
 		next.Members = append(next.Members, entry)
 		joining = entry.ID
 		if err := next.fits(); err != nil {
 			return nil, err
 		}
 	case changeRemove:
-		if c.id == self {
-			return nil, invalidError("the primary does not remove itself")
+		if len(c.ids) == 0 {
+			return nil, nil
 		}
-		if prev.member(c.id) == nil {
-			return nil, invalidError(c.id + " is not a member")
+		for _, id := range c.ids {
+			if id == self {
+				return nil, invalidError("the primary does not remove itself")
+			}
+			if prev.member(id) == nil {
+				return nil, invalidError(id + " is not a member")
+			}
 		}
-		next.Members = slices.DeleteFunc(next.Members, func(m RosterMember) bool { return m.ID == c.id })
+		next.Members = slices.DeleteFunc(next.Members, func(m RosterMember) bool { return slices.Contains(c.ids, m.ID) })
 	case changeRecord:
 		if !prev.moved() {
 			return nil, invalidError("nobody is recorded in a network that has not moved")

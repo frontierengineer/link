@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"slices"
 
 	"github.com/flynn/noise"
 )
@@ -20,8 +21,11 @@ import (
 
 // The context string of each ML-DSA signature (section 13).
 const (
-	contextRoster   = "frontier-link/2/roster"
-	contextRegister = "frontier-link/2/register"
+	contextRoster      = "frontier-link/2/roster"
+	contextRegister    = "frontier-link/2/register"
+	contextSessionInit = "frontier-link/2/session-init"
+	contextSessionResp = "frontier-link/2/session-resp"
+	contextEnrol       = "frontier-link/2/enrol"
 )
 
 const pqDigestLabel = "frontier-link/2/pq-key"
@@ -106,6 +110,31 @@ func verifyMLDSA(publicKey, message, sig []byte, context string) bool {
 // pqDigest is the pq digest of an ML-DSA public key (13.2): what a roster entry lists.
 func pqDigest(publicKey []byte) [32]byte {
 	return sha256.Sum256(append([]byte(pqDigestLabel), publicKey...))
+}
+
+// quantumSuite is the suite byte of section 13's handshake and pairing messages.
+const quantumSuite = 0x02
+
+// hybridPsk is the pre-shared key of 13.4 and 13.7: secret is what ct holds for ek, extra what
+// else goes in.
+func hybridPsk(label string, secret, ek, ct []byte, extra string) ([]byte, error) {
+	ikm := slices.Concat(secret, []byte(extra))
+	defer clear(ikm)
+	d := sha256.Sum256(slices.Concat(ek, ct))
+	return hkdf.Key(sha256.New, ikm, nil, label+string(d[:]), 32)
+}
+
+// jsonOf is the JSON object a message carries.
+func jsonOf(b []byte) (map[string]any, error) {
+	tree, err := parseJSON(b)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := tree.(map[string]any)
+	if !ok {
+		return nil, errors.New("not an object")
+	}
+	return m, nil
 }
 
 func nodeMLDSASeed(seed []byte) ([]byte, error) {

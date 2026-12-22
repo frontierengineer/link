@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { b64u, fromHex, toHex, utf8 } from '../src/bytes.js';
 import { sha256 } from '../src/crypto.js';
-import { InvalidError, RosterFullError } from '../src/errors.js';
+import { InvalidError } from '../src/errors.js';
 import { canonicalize } from '../src/jcs.js';
 import * as published from '../src/index.js';
 import { rosterProblem, rosterSigningBytes, rosterSize, signRoster, type Roster } from '../src/roster.js';
@@ -14,6 +14,7 @@ import {
   createMovedNetwork,
   ENTRY_FULL_BYTES,
   fullSize,
+  hasRoom,
   isMoved,
   membersOverLimit,
   nextRoster,
@@ -22,13 +23,22 @@ import {
   quantumProblem,
   resignHolds,
   quantumSigningBytes,
-  recordedPq,
   signBody,
   startOn,
-  unrecordedMembers,
   type QuantumRoster,
 } from '../src/quantum-roster.js';
-import { answerReturn, beginReturn, leaveDuringReturn, openQuestions, resignDuringReturn, sessionDuringReturn, settleReturn, settlesReturn, type Return } from '../src/quantum-return.js';
+import {
+  answerReturn,
+  arrivesDuringReturn,
+  beginReturn,
+  leaveDuringReturn,
+  openQuestions,
+  resignDuringReturn,
+  sessionDuringReturn,
+  settleReturn,
+  type Return,
+  type ReturnQuestion,
+} from '../src/quantum-return.js';
 import { fixedSource } from '../scripts/quantum-vectors.js';
 import { VECTORS_PATH } from '../scripts/vectors.js';
 
@@ -51,6 +61,13 @@ for (const c of v.rosters.crowds) {
   const net = quantumNetworkKey(fromHex(v.rosters.crowdNetworkSeed));
   const all = [identityOf(v.rosters.crowdPrimarySeed)];
   for (let i = 1; i < c.members; i++) all.push(identityOf(toHex(sha256(utf8(`frontier-link/vectors/member/${i}`)))));
+  const listed = [...all.filter((_, i) => !(c.skip ?? []).includes(i))].map((q) => ({
+    id: q.identity.id,
+    ed25519: b64u(q.identity.ed25519.pub),
+    x25519: b64u(q.identity.x25519.pub),
+    ...(c.moved || c.fields ? { pq: q.pq } : {}),
+    ...(c.fields ? { k: 1 } : {}),
+  }));
   const body = {
     network: net.key.id,
     version: c.version,
@@ -58,9 +75,8 @@ for (const c of v.rosters.crowds) {
     relay: c.relayBytes === 0 ? '' : 'wss://r.example/'.padEnd(c.relayBytes, 'a'),
     networkKey: b64u(net.key.ed25519.pub),
     primary: all[0]!.identity.id,
-    members: all
-      .map((q) => ({ id: q.identity.id, ed25519: b64u(q.identity.ed25519.pub), x25519: b64u(q.identity.x25519.pub), ...(c.moved ? { pq: q.pq } : {}) }))
-      .sort((a, b) => (a.id < b.id ? -1 : 1)),
+    members: [...listed, ...(c.extra ?? [])].sort((a, b) => (a.id < b.id ? -1 : 1)),
+    ...(c.fields ? { note: 'n' } : {}),
   };
   crowds.set(c.name, c.moved ? signBody({ ...body, networkKeyPq: net.networkKeyPq }, net, source) : signRoster(body, net.key));
 }
@@ -103,6 +119,7 @@ test('group 4: full sizes', () => {
     assert.equal(fullSize(named[c.roster]!), c.fullSize, c.name);
     assert.equal(c.fullSize, 7367 + Math.max(c.relayBytes, 213) + ENTRY_FULL_BYTES * named[c.roster]!.members.length);
   }
+  for (const c of v.pairing.room) assert.equal(hasRoom(named[c.roster] ?? crowds.get(c.roster)!), c.room, c.roster);
   for (const c of v.fullSize.mustGo) assert.equal(membersOverLimit(named[c.roster] ?? crowds.get(c.roster)!), c.members, c.roster);
 });
 
@@ -149,53 +166,82 @@ test('group 5: acceptance against the pinned keys', () => {
 test('group 5: what a client starts on', () => {
   const at = (n: string | null) => (n === null ? null : named[n]!);
   for (const c of v.starting) {
+    if (c.error) {
+      const anchor = c.anchorInvalid ? v.rosters.invalid.find((x: { name: string }) => x.name === c.anchorInvalid).roster : at(c.anchor);
+      assert.throws(() => startOn(at(c.stored), anchor), (e: { code?: string }) => e.code === c.error, c.name);
+      assert.throws(() => beginReturn(anchor, at(c.stored), 'a'.repeat(26)), (e: { code?: string }) => e.code === c.error, c.name);
+      continue;
+    }
     const s = startOn(at(c.stored), at(c.anchor), c.networkKeyPq);
     assert.equal(s.roster, at(c.starts), c.name);
     assert.equal(s.anchor, at(c.anchorAfter), c.name);
     assert.equal(s.disbelieved, c.disbelieved, c.name);
   }
-  // A corrupt anchor is the caller's mistake, never a reason to go back to classical trust.
-  const broken = { ...named['moved, all recorded']!, version: 99 };
-  assert.throws(() => startOn(named['unmoved'], broken), InvalidError);
+  // Whatever is there in an anchor's place is not "no anchor".
+  for (const x of [{}, '', 0, false]) assert.throws(() => startOn(named['unmoved'], x as unknown as Roster), InvalidError);
 });
 
-test('group 5: a primary returns, and asks', () => {
-  for (const c of v.returning.cases) {
+const rosterNamed = (name: string) => named[name] ?? crowds.get(name)!;
+/** A roster signed, as recorded: by name, by digest, or none. */
+const sameAs = (r: Roster | null, want: { roster?: string | null; sha256?: string }, what: string) => {
+  if (want.sha256) assert.equal(r && digest(r), want.sha256, what);
+  else if (!want.roster) assert.equal(r, null, what);
+  else same(r, rosterNamed(want.roster), what);
+};
+const keyOf = (q: ReturnQuestion) => (q.kind === 'relay' ? 'relay' : `${q.kind} ${q.id}`);
+
+for (const c of v.returning) {
+  test(`group 5: a primary returns: ${c.name}`, () => {
     const signer = signerOf(c);
-    const [anchor, stored] = [named[c.anchor]!, named[c.stored]!];
+    const [anchor, stored] = [rosterNamed(c.anchor) as QuantumRoster, rosterNamed(c.stored)];
     const self = signer.identity.identity.id;
     const s = beginReturn(anchor, stored, self, c.given);
-    assert.equal(s.waiting !== null, c.waits, c.name);
-    assert.equal(s.above, c.above, c.name);
-    assert.deepEqual(s.lapsed, c.lapsed ? c.given : null, c.name);
-    if (!s.waiting) continue;
+    assert.equal(s.waiting !== null, c.waits);
+    assert.equal(s.above, c.above);
+    assert.deepEqual(s.lapsed, c.lapsed ? c.given : null);
+    if (!s.waiting) return;
     let r: Return = s.waiting;
-    const check = (want: { open: string[]; answers: unknown; roster: string | null }) => {
-      assert.deepEqual(openQuestions(r).map((q) => (q.kind === 'relay' ? 'relay' : `${q.kind} ${q.id}`)), want.open, c.name);
-      assert.deepEqual(r.answers, want.answers, c.name);
-      const signed = settleReturn(r, signer, c.now);
-      if (want.roster === null) assert.equal(signed, null, c.name);
-      else same(signed, named[want.roster], c.name);
+    const check = (want: { open: string[]; answers: unknown; roster?: string | null; sha256?: string }, what: string) => {
+      assert.deepEqual(openQuestions(r).map(keyOf), want.open, what);
+      assert.deepEqual(r.answers, want.answers, what);
+      sameAs(settleReturn(r, signer, c.now), want, what);
     };
-    check(c.start);
-    for (const [id, yes] of Object.entries(c.sessions)) assert.equal(sessionDuringReturn(r, id), yes);
-    for (const step of c.steps) {
-      if (step.restart) r = beginReturn(anchor, stored, self, JSON.parse(JSON.stringify(r.answers))).waiting!;
+    check(c.start, 'at the start');
+    for (const [id, yes] of Object.entries(c.sessions ?? {})) assert.equal(sessionDuringReturn(r, id), yes);
+    for (const [i, step] of c.steps.entries()) {
+      const what = `step ${i + 1}`;
+      if (step.arrives) {
+        const a = arrivesDuringReturn(r, rosterNamed(step.arrives));
+        assert.equal(a.outcome, step.outcome, what);
+        if (a.outcome === 'primary-no-more') {
+          assert.deepEqual([a.open.map(keyOf), a.gone], [step.open, step.gone], what);
+          continue;
+        }
+        if (a.outcome === 'settles') {
+          assert.deepEqual([a.remove, a.unsigned], [step.remove, step.unsigned], what);
+          sameAs(a.remove.length ? nextRoster(a.roster, { kind: 'remove', ids: a.remove }, signer, c.now) : null, step, what);
+          continue;
+        }
+        if (a.outcome === 'new-anchor') r = a.waiting;
+      } else if (step.restart) r = beginReturn(r.anchor, stored, self, JSON.parse(JSON.stringify(r.answers))).waiting!;
       else if (step.leave) {
         r = leaveDuringReturn(r, step.leave);
         assert.equal(sessionDuringReturn(r, step.leave), false);
+        assert.equal(leaveDuringReturn(r, step.leave), r, 'said twice');
       } else if (step.resign) {
         assert.equal(resignDuringReturn(r, self, step.message), null);
         r = resignDuringReturn(r, step.resign, step.message)!;
         assert.equal(resignDuringReturn(r, step.resign, step.message), null, 'no session is left to resign on');
-      } else r = answerReturn(r, openQuestions(r).find((q) => (q.kind === 'relay' ? 'relay' : `${q.kind} ${q.id}`) === step.answer)!, step.yes);
-      check(step);
+      } else {
+        const [kind, id] = step.answer.split(' ');
+        const run = () => answerReturn(r, { kind, id } as ReturnQuestion, step.yes);
+        if (step.error) assert.throws(run, (e: { code?: string }) => e.code === step.error, what);
+        else r = run();
+      }
+      check(step, what);
     }
-  }
-  const s = v.returning.settling;
-  const waiting = beginReturn(named[s.anchor]!, named[s.stored]!, named[s.anchor]!.primary).waiting!;
-  for (const c of s.cases) assert.equal(settlesReturn(waiting, named[c.roster]), c.settles, c.roster);
-});
+  });
+}
 
 test('group 5: a resign is judged by who signed it, and not by its time', () => {
   const { roster, cases } = v.resigning;
@@ -203,8 +249,8 @@ test('group 5: a resign is judged by who signed it, and not by its time', () => 
   for (const c of cases) assert.equal(resignHolds(named[roster]!, c.from, c.message), c.taken, c.name);
 });
 
-test('a return: what is refused, and an addition past the limit', () => {
-  const c = v.returning.cases.find((x: { name: string }) => x.name === 'everything confirmed');
+test('a return: what is refused', () => {
+  const c = v.returning.find((x: { name: string }) => x.name === 'everything confirmed');
   const signer = signerOf(c);
   const self = signer.identity.identity.id;
   const { waiting } = beginReturn(named[c.anchor]!, named[c.stored]!, self);
@@ -214,26 +260,6 @@ test('a return: what is refused, and an addition past the limit', () => {
   const added = openQuestions(waiting!)[0]!;
   assert.ok(added.kind === 'added');
   assert.throws(() => answerReturn(leaveDuringReturn(waiting!, added.id), added, true), InvalidError);
-
-  // 290 at the anchor, one of them removed by the old build and another member added.
-  const net = signer.network;
-  const anchor = crowds.get('290, moved') as QuantumRoster;
-  const gone = anchor.members.find((m) => m.id !== self)!;
-  const extra = named['moved, a fourth member']!.members.find((m) => !anchor.members.some((a) => a.id === m.id))!;
-  const strip = (m: { id: string; ed25519: string; x25519: string }) => ({ id: m.id, ed25519: m.ed25519, x25519: m.x25519 });
-  const { networkKeyPq: _k, signaturePq: _p, signature: _s, ...rest } = anchor;
-  const stored = signRoster({ ...rest, version: 2, members: [...anchor.members.filter((m) => m !== gone).map(strip), strip(extra)] }, net.key);
-  let r = beginReturn(anchor, stored, self).waiting!;
-  const q = (kind: string) => openQuestions(r).find((x) => x.kind === kind)!;
-  const add = q('added');
-  assert.throws(() => answerReturn(r, add, true), RosterFullError);
-  assert.equal(openQuestions(r).length, 2, 'the question stands');
-  r = answerReturn(r, q('removed'), true);
-  r = answerReturn(r, add, true);
-  const signed = settleReturn(r, signer, 1)!;
-  assert.equal(signed.members.length, 290);
-  assert.equal(recordedPq(signed, extra.id), undefined, 'an added member enrols');
-  assert.equal(unrecordedMembers(signed).length, 1);
 });
 
 test('a primary whose own entry has another key signs nothing (wrong-key)', () => {
@@ -242,7 +268,7 @@ test('a primary whose own entry has another key signs nothing (wrong-key)', () =
   const { signature: _s, signaturePq: _p, ...body } = q;
   const stolen = signBody({ ...body, members: body.members.map((m) => (m.id === q.primary ? { ...m, pq: b64u(new Uint8Array(32)) } : m)) }, net, source);
   const signer = { identity: identityOf(v.rosters.crowdPrimarySeed), network: net, source };
-  for (const change of [{ kind: 'move' } as const, { kind: 'remove', id: q.members.find((m) => m.id !== q.primary)!.id } as const]) {
+  for (const change of [{ kind: 'move' } as const, { kind: 'remove', ids: [q.members.find((m) => m.id !== q.primary)!.id] } as const]) {
     assert.throws(() => nextRoster(stolen, change, signer, 1), (e: { code?: string }) => e.code === 'wrong-key');
   }
   // Nor with a network seed that is not the network's.

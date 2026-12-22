@@ -36,7 +36,7 @@ type QuantumNetwork struct {
 	PQDigest     string `json:"pqDigest"`
 }
 
-// QuantumRoster is a roster of network 0. Valid is section 3's verdict alone, ValidPq section
+// QuantumRoster is a roster of network 0, or of network 1 where its name says so. Valid is section 3's verdict alone, ValidPq section
 // 13.3's.
 type QuantumRoster struct {
 	Name           string          `json:"name"`
@@ -70,6 +70,10 @@ type RelayCase struct {
 	// connected: as clients of section 13 ("new") or not ("old").
 	Held      string            `json:"held,omitempty"`
 	Connected map[string]string `json:"connected,omitempty"`
+	// Compact: it holds the roster's compact record instead (section 9). Restored: afterwards it
+	// holds the roster in full again.
+	Compact  bool `json:"compact,omitempty"`
+	Restored bool `json:"restored,omitempty"`
 	// Push is a roster message from a connected member; without it the node registers.
 	Push   bool   `json:"push,omitempty"`
 	Node   int    `json:"node"`
@@ -129,9 +133,9 @@ func quantum(ks []*link.Keys, ns []*link.NetworkKeys) (*Quantum, error) {
 	q := &Quantum{About: []string{
 		"Section 13 of the protocol (quantum safety). ML-DSA-65 signatures here are deterministic; an implementation's own may be hedged.",
 		"keys and networks: the ML-DSA key of each seed above, by index, and its pq digest.",
-		"rosters: of network 0, in JCS form; signingInput is what signature covers and signingInputPq what signaturePq covers. valid is section 3's verdict alone (an old client's or relay's), validPq that of section 13.3.",
+		"rosters: of network 0, or of network 1 where the name says so, in JCS form; signingInput is what signature covers and signingInputPq what signaturePq covers. valid is section 3's verdict alone (an old client's or relay's), validPq that of section 13.3.",
 		"registrations: sig (Ed25519) and sigPq (ML-DSA, context frontier-link/2/register) over the same message.",
-		"relay: a relay holds a roster in full (held), with members connected as clients of section 13 (new: their register had key and sigPq) or older ones (old). Then node, by index, registers with a roster (none where it is absent) and with key and sigPq as proof says, or pushes one. registered is the answer, with the roster the relay sends in it; close is the close code, told the roster sent in a roster message before it; error is the code of an error message. closed are the connected members closed by it, replaced marking a replaced message sent first, with the challenge, ts, sig and sigPq of the register that replaces it; every other member stays connected. after is the version of the roster the relay then holds, 0 for none.",
+		"relay: a relay holds a roster in full (held), with members connected as clients of section 13 (new: their register had key and sigPq) or older ones (old). Then node, by index, registers with a roster (none where it is absent) and with key and sigPq as proof says, or pushes one. registered is the answer, with the roster the relay sends in it; close is the close code, told the roster sent in a roster message before it; error is the code of an error message. closed are the connected members closed by it, replaced marking a replaced message sent first, with the challenge, ts, sig and sigPq of the register that replaces it; every other member stays connected. after is the version of the roster the relay then holds, 0 for none. Where compact is true the relay holds the compact record of held (section 9) instead, and restored says whether it then holds the roster in full.",
 	}}
 	var pqs []*mldsa.PrivateKey
 	for i, s := range seeds() {
@@ -224,6 +228,20 @@ func quantum(ks []*link.Keys, ns []*link.NetworkKeys) (*Quantum, error) {
 	}
 	alter("signature")(badSignature)
 	abc, abcd := []int{a, b, c}, []int{a, b, c, d}
+	badOlder := object(4, abcd, a, b)
+	if err := link.SignMovedRoster(badOlder, n0, npqs[0]); err != nil {
+		return nil, err
+	}
+	alter("signature")(badOlder)
+	anotherPrimary := object(5, abc, a, b)
+	anotherPrimary["primary"] = ks[b].ID.String()
+	otherRelay := object(5, abc, a, b)
+	otherRelay["relay"] = "wss://elsewhere.example/v1"
+	foreign := object(4, abcd, a, b)
+	foreign["network"], foreign["networkKey"] = ns[1].ID.String(), b64(ns[1].Ed25519Public)
+	if err := link.SignMovedRoster(foreign, ns[1], npqs[1]); err != nil {
+		return nil, err
+	}
 	for _, err := range []error{
 		moved("moved 5", object(5, abc, a, b), npqs[0], nil),
 		moved("moved 4, listing node 3", object(4, abcd, a, b), npqs[0], nil),
@@ -239,6 +257,11 @@ func quantum(ks []*link.Keys, ns []*link.NetworkKeys) (*Quantum, error) {
 		moved("moved 6, signaturePq alone", object(6, abc, a, b), npqs[0], func(r map[string]any) { delete(r, "networkKeyPq") }),
 		moved("moved 6, the primary without a pq", object(6, abc, b), npqs[0], nil),
 		add("moved 6, signature altered", badSignature),
+		moved("moved 5, signaturePq altered", object(5, abc, a, b), npqs[0], alter("signaturePq")),
+		moved("moved 5, another primary", anotherPrimary, npqs[0], nil),
+		moved("moved 5, another relay, signaturePq by another key under the network's", otherRelay, npqs[1], func(r map[string]any) { r["networkKeyPq"] = q.Networks[0].NetworkKeyPq }),
+		add("moved 4, listing node 3, signature altered", badOlder),
+		add("moved 4, of network 1, listing node 3", foreign),
 	} {
 		if err != nil {
 			return nil, err
@@ -341,6 +364,17 @@ func relayCases() []RelayCase {
 		{Name: "without a roster, in an unmoved network", Held: "unmoved 4", Node: 1, Proof: ProofOwn, Registered: at(4, "unmoved 4")},
 		{Name: "without a roster, sigPq altered", Held: held, Node: 1, Proof: ProofAltered, Close: 4007},
 		{Name: "without a roster, a node the relay's does not list is sent none", Held: held, Node: 3, Proof: ProofOwn, Close: 4008},
+
+		// Whoever shows a roster that proves nothing is told nothing.
+		{Name: "a member the relay's roster has removed, presenting an invalid one, is sent none", Held: held, Node: 3, Roster: "moved 4, listing node 3, signature altered", Proof: ProofOwn, Close: 4008},
+		{Name: "a member the relay's roster has removed, presenting another network's, is sent none", Held: held, Node: 3, Roster: "moved 4, of network 1, listing node 3", Proof: ProofOwn, Close: 4008},
+
+		// A compact record, restored by the roster it was cut from and by no other of its version.
+		{Name: "a compact record, restored by its own roster", Held: held, Compact: true, Node: 2, Roster: held, Proof: ProofNone, Registered: at(5, ""), Restored: true},
+		{Name: "a compact record of an unmoved roster, restored by its own", Held: "unmoved 4", Compact: true, Node: 2, Roster: "unmoved 4", Proof: ProofNone, Registered: at(4, ""), Restored: true},
+		{Name: "a compact record, not restored where signaturePq does not verify", Held: held, Compact: true, Node: 2, Roster: "moved 5, signaturePq altered", Proof: ProofNone, Registered: at(5, "")},
+		{Name: "a compact record, not restored by one with another relay that the network's ML-DSA key did not sign", Held: held, Compact: true, Node: 2, Roster: "moved 5, another relay, signaturePq by another key under the network's", Proof: ProofNone, Registered: at(5, "")},
+		{Name: "a compact record, not restored by one with another primary", Held: held, Compact: true, Node: 2, Roster: "moved 5, another primary", Proof: ProofNone, Registered: at(5, "")},
 
 		// Pushed.
 		// To a relay these are one thing, a member the roster no longer lists: a recorded one, which

@@ -38,7 +38,10 @@ func GenerateCode() string {
 // NormalizeCode is the canonical code for user input: hyphens and whitespace dropped,
 // upper-cased, I and L read as 1, O as 0. It fails when the result is not 8 Crockford
 // characters.
-func NormalizeCode(input string) (string, error) {
+func NormalizeCode(input string) (string, error) { return canonicalCode(input, codeLength) }
+
+// canonicalCode is the canonical form of a code of n characters.
+func canonicalCode(input string, n int) (string, error) {
 	var b strings.Builder
 	for _, r := range input {
 		if r == '-' || unicode.IsSpace(r) {
@@ -53,8 +56,8 @@ func NormalizeCode(input string) (string, error) {
 		b.WriteRune(r)
 	}
 	code := b.String()
-	if len(code) != codeLength || strings.Trim(code, crockford) != "" {
-		return "", errors.New("a pairing code is 8 characters from 0-9 and A-Z without I, L, O, U")
+	if len(code) != n || strings.Trim(code, crockford) != "" {
+		return "", fmt.Errorf("a pairing code is %d characters from 0-9 and A-Z without I, L, O, U", n)
 	}
 	return code, nil
 }
@@ -77,10 +80,21 @@ type PairingLink struct {
 	Relay   string
 }
 
+// paramsForm is what tells one version of the pairing parameters from the other: section 5.1's,
+// or 13.7's.
+type paramsForm struct {
+	version    string
+	codeLength int
+	// Errors repeat nothing of what was read, which may hold the code (13.7).
+	quiet bool
+}
+
+var paramsV1 = paramsForm{version: "1", codeLength: codeLength}
+
 // pairingParams writes the pairing parameters, v=1&n=<network>&c=<code>&i=<code id>&r=<relay>,
 // each value percent-encoded as ECMAScript's encodeURIComponent does, with no i for the
 // default code.
-func pairingParams(p PairingLink) (string, error) {
+func pairingParams(p PairingLink, form paramsForm) (string, error) {
 	if !IsNodeID(p.Network) {
 		return "", errors.New("network is not a node id")
 	}
@@ -91,16 +105,22 @@ func pairingParams(p PairingLink) (string, error) {
 		}
 		id = "&i=" + encodeURIComponent(p.CodeID)
 	}
-	code, err := NormalizeCode(p.Code)
+	code, err := canonicalCode(p.Code, form.codeLength)
 	if err != nil {
 		return "", err
 	}
-	return "v=1&n=" + encodeURIComponent(p.Network) + "&c=" + encodeURIComponent(code) + id + "&r=" + encodeURIComponent(p.Relay), nil
+	return "v=" + form.version + "&n=" + encodeURIComponent(p.Network) + "&c=" + encodeURIComponent(code) + id + "&r=" + encodeURIComponent(p.Relay), nil
 }
 
 // readPairingParams reads pairing parameters; what names them in errors, and badVersion, when
 // not empty, is the error for a missing or unknown version.
-func readPairingParams(s, what, badVersion string) (PairingLink, error) {
+func readPairingParams(s, what, badVersion string, form paramsForm) (PairingLink, error) {
+	quoted := func(text string) string {
+		if form.quiet {
+			return ""
+		}
+		return text
+	}
 	params := map[string]string{}
 	for _, part := range strings.Split(s, "&") {
 		if part == "" {
@@ -108,14 +128,17 @@ func readPairingParams(s, what, badVersion string) (PairingLink, error) {
 		}
 		key, value, ok := strings.Cut(part, "=")
 		if !ok {
-			return PairingLink{}, fmt.Errorf("%s parameter without a value: %s", what, part)
+			return PairingLink{}, fmt.Errorf("%s parameter without a value%s", what, quoted(": "+part))
 		}
 		if _, dup := params[key]; dup {
+			if form.quiet {
+				key = "a parameter"
+			}
 			return PairingLink{}, fmt.Errorf("%s repeats %s", what, key)
 		}
 		v, err := url.PathUnescape(value) // decodeURIComponent: %XX only, '+' stays '+'
 		if err != nil || !utf8.ValidString(v) {
-			return PairingLink{}, fmt.Errorf("%s: malformed percent-encoding in %s", what, key)
+			return PairingLink{}, fmt.Errorf("%s: malformed percent-encoding%s", what, quoted(" in "+key))
 		}
 		params[key] = v
 	}
@@ -124,10 +147,10 @@ func readPairingParams(s, what, badVersion string) (PairingLink, error) {
 		return PairingLink{}, errors.New(badVersion)
 	case v == "":
 		return PairingLink{}, fmt.Errorf("%s: missing v", what)
-	case v != "1" && badVersion != "":
+	case v != form.version && badVersion != "":
 		return PairingLink{}, errors.New(badVersion)
-	case v != "1":
-		return PairingLink{}, fmt.Errorf("%s: unknown version %s", what, v)
+	case v != form.version:
+		return PairingLink{}, fmt.Errorf("%s: unknown version%s", what, quoted(" "+v))
 	}
 	p := PairingLink{Network: params["n"], CodeID: params["i"], Relay: params["r"]}
 	if p.Network == "" {
@@ -152,12 +175,15 @@ func readPairingParams(s, what, badVersion string) (PairingLink, error) {
 	}
 	u, err := url.Parse(p.Relay)
 	if err != nil {
+		if form.quiet {
+			err = errors.New("relay is not a URL")
+		}
 		return PairingLink{}, fmt.Errorf("%s: %w", what, err)
 	}
 	if s := strings.ToLower(u.Scheme); s != "ws" && s != "wss" {
 		return PairingLink{}, fmt.Errorf("%s: relay must be a ws:// or wss:// URL", what)
 	}
-	code, err := NormalizeCode(params["c"])
+	code, err := canonicalCode(params["c"], form.codeLength)
 	if err != nil {
 		return PairingLink{}, err
 	}
@@ -175,7 +201,7 @@ func BuildPairingParams(p PairingLink) (string, error) {
 	if !IsRelayURL(p.Relay) {
 		return "", invalidError("pairing parameters: relay must be a ws:// or wss:// URL")
 	}
-	s, err := pairingParams(p)
+	s, err := pairingParams(p, paramsV1)
 	if err != nil {
 		return "", invalidError("pairing parameters: " + err.Error())
 	}
@@ -187,7 +213,7 @@ func BuildPairingParams(p PairingLink) (string, error) {
 // and a missing i reads as DefaultCodeID. It fails invalid on a missing parameter, an empty i, an
 // unknown version, a repeated parameter, or a value that is not what its parameter holds.
 func ParsePairingParams(params string) (PairingLink, error) {
-	p, err := readPairingParams(params, "pairing parameters", "")
+	p, err := readPairingParams(params, "pairing parameters", "", paramsV1)
 	if err != nil {
 		return PairingLink{}, invalidError(err.Error())
 	}
@@ -200,7 +226,7 @@ func ParsePairingParams(params string) (PairingLink, error) {
 // BuildPairingLink writes frontier://pair? followed by the pairing parameters: one wrapping of
 // them (section 5.1).
 func BuildPairingLink(p PairingLink) (string, error) {
-	s, err := pairingParams(p)
+	s, err := pairingParams(p, paramsV1)
 	if err != nil {
 		return "", err
 	}
@@ -214,7 +240,7 @@ func ParsePairingLink(link string) (PairingLink, error) {
 	if !strings.HasPrefix(link, prefix) {
 		return PairingLink{}, errors.New("not a frontier://pair link")
 	}
-	return readPairingParams(link[len(prefix):], "pairing link", "unsupported pairing link version")
+	return readPairingParams(link[len(prefix):], "pairing link", "unsupported pairing link version", paramsV1)
 }
 
 // encodeURIComponent is ECMAScript's: every byte of the UTF-8 encoding is percent-encoded

@@ -18,20 +18,25 @@ export function generateCode(): string {
   return [...randomBytes(CODE_LENGTH)].map((b) => CROCKFORD[b & 31]!).join('');
 }
 
-/**
- * The canonical code for user input: hyphens and whitespace dropped, upper-cased,
- * I and L read as 1, O as 0. Throws when the result is not 8 Crockford characters.
- */
-export function normalizeCode(input: string): string {
+/** The canonical form of a code of `length` characters; throws for anything else. */
+export function canonicalCode(input: string, length: number): string {
   const code = input
     .replace(/[\s-]/g, '')
     .toUpperCase()
     .replace(/[IL]/g, '1')
     .replace(/O/g, '0');
-  if (code.length !== CODE_LENGTH || [...code].some((c) => !CROCKFORD.includes(c))) {
-    throw new Error('a pairing code is 8 characters from 0-9 and A-Z without I, L, O, U');
+  if (code.length !== length || [...code].some((c) => !CROCKFORD.includes(c))) {
+    throw new Error(`a pairing code is ${length} characters from 0-9 and A-Z without I, L, O, U`);
   }
   return code;
+}
+
+/**
+ * The canonical code for user input: hyphens and whitespace dropped, upper-cased,
+ * I and L read as 1, O as 0. Throws when the result is not 8 Crockford characters.
+ */
+export function normalizeCode(input: string): string {
+  return canonicalCode(input, CODE_LENGTH);
 }
 
 /** `XXXX-XXXX`. */
@@ -61,9 +66,19 @@ export interface PairingLink {
 /** The pairing parameters to write: no `codeId` (or `DEFAULT_CODE_ID`) for the default code. */
 export type PairingParts = Omit<PairingLink, 'codeId'> & { codeId?: string };
 
+/** What tells one version of the pairing parameters from the other: section 5.1's, or 13.7's. */
+export interface ParamsForm {
+  version: string;
+  codeLength: number;
+  /** Errors repeat nothing of what was read, which may hold the code (13.7). */
+  quiet?: boolean;
+}
+
+const V1: ParamsForm = { version: '1', codeLength: CODE_LENGTH };
+
 /** The pairing parameters (section 5.1), `v=1&n=…&c=…&i=…&r=…`, with no scheme around them and
  * no `i` for the default code. */
-function paramString(p: PairingParts, Err: new (message: string) => Error): string {
+export function paramString(p: PairingParts, Err: new (message: string) => Error, form = V1): string {
   if (!isNodeId(p.network)) throw new Err('network is not a node id');
   const codeId = p.codeId ?? DEFAULT_CODE_ID;
   try {
@@ -73,34 +88,35 @@ function paramString(p: PairingParts, Err: new (message: string) => Error): stri
   }
   let code: string;
   try {
-    code = normalizeCode(p.code);
+    code = canonicalCode(p.code, form.codeLength);
   } catch (e) {
     throw new Err((e as Error).message);
   }
   const i = codeId === DEFAULT_CODE_ID ? '' : `&i=${encodeURIComponent(codeId)}`;
-  return `v=1&n=${encodeURIComponent(p.network)}&c=${encodeURIComponent(code)}${i}&r=${encodeURIComponent(p.relay)}`;
+  return `v=${form.version}&n=${encodeURIComponent(p.network)}&c=${encodeURIComponent(code)}${i}&r=${encodeURIComponent(p.relay)}`;
 }
 
 /** Reads pairing parameters (section 5.1); `what` names them in errors. */
-function readParams(s: string, what: string, Err: new (message: string) => Error, versionMessage?: string): PairingLink {
+export function readParams(s: string, what: string, Err: new (message: string) => Error, versionMessage?: string, form = V1): PairingLink {
+  const quoted = (text: string) => (form.quiet ? '' : text);
   const params = new Map<string, string>();
   for (const part of s.split('&')) {
     if (part === '') continue;
     const eq = part.indexOf('=');
-    if (eq < 0) throw new Err(`${what} parameter without a value: ${part}`);
+    if (eq < 0) throw new Err(`${what} parameter without a value${quoted(`: ${part}`)}`);
     const key = part.slice(0, eq);
-    if (params.has(key)) throw new Err(`${what} repeats ${key}`);
+    if (params.has(key)) throw new Err(`${what} repeats ${quoted(key) || 'a parameter'}`);
     let value: string;
     try {
       value = decodeURIComponent(part.slice(eq + 1));
     } catch {
-      throw new Err(`${what}: malformed percent-encoding in ${key}`);
+      throw new Err(`${what}: malformed percent-encoding${quoted(` in ${key}`)}`);
     }
     params.set(key, value);
   }
   const v = params.get('v');
   if (!v) throw new Err(versionMessage ?? `${what}: missing v`);
-  if (v !== '1') throw new Err(versionMessage ?? `${what}: unknown version ${v}`);
+  if (v !== form.version) throw new Err(versionMessage ?? `${what}: unknown version${quoted(` ${v}`)}`);
   const network = params.get('n');
   const code = params.get('c');
   // A missing `i` is the default code's; an empty one is refused like every other empty value.
@@ -125,7 +141,7 @@ function readParams(s: string, what: string, Err: new (message: string) => Error
   if (proto !== 'wss:' && proto !== 'ws:') throw new Err(`${what}: relay must be a ws:// or wss:// URL`);
   let canonical: string;
   try {
-    canonical = normalizeCode(code);
+    canonical = canonicalCode(code, form.codeLength);
   } catch (e) {
     throw new Err((e as Error).message);
   }

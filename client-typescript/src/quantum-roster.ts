@@ -163,23 +163,38 @@ export function fullSize(roster: Omit<Roster, 'signature'>): number {
   ).length;
 }
 
-/** How many members must go before the network can move: 0 when it fits already. */
+/** How many members must go before the network can move: 0 when it fits already. Counted for the
+ * roster the primary would sign, so of an unmoved one without the fields that are left out. */
 export function membersOverLimit(roster: Roster): number {
-  return Math.max(0, Math.ceil((fullSize(roster) - MAX_ROSTER_BYTES) / ENTRY_FULL_BYTES));
+  return Math.max(0, Math.ceil((fullSize(carriedOver(roster)) - MAX_ROSTER_BYTES) / ENTRY_FULL_BYTES));
+}
+
+/** Whether the network has room for one more member: without it a primary opens no pairing code (13.7). */
+export function hasRoom(roster: Roster): boolean {
+  return fullSize(carriedOver(roster)) + ENTRY_FULL_BYTES <= MAX_ROSTER_BYTES;
 }
 
 // ── Signing ──
 
 type Body = Omit<QuantumRoster, 'signature' | 'signaturePq'>;
 
-function withoutPq(m: QuantumMember): QuantumMember {
-  const { pq: _pq, ...rest } = m;
-  return rest;
-}
+/** An entry's id and two keys, and nothing else it carried. */
+export const plainEntry = (m: RosterMember): RosterMember => ({ id: m.id, ed25519: m.ed25519, x25519: m.x25519 });
 
 function bodyOf(roster: QuantumRoster): Body {
   const { signature: _s, signaturePq: _p, ...rest } = roster;
   return rest;
+}
+
+/**
+ * What of `prev` goes into the roster after it (13.3): of a moved one everything, its fields this
+ * document does not define included; of an unmoved one those section 3 defines and no more, for a
+ * classical key alone vouches for the rest.
+ */
+function carriedOver(prev: Roster): Body {
+  if (isMoved(prev)) return bodyOf(prev as QuantumRoster);
+  const { network, version, issuedAt, relay, networkKey, primary, members } = prev;
+  return { network, version, issuedAt, relay, networkKey, primary, members: members.map(plainEntry) };
 }
 
 /** Signs `body` with one key when it is unmoved, and with both when it has `networkKeyPq`:
@@ -197,11 +212,18 @@ export function signBody(body: Body, network: QuantumNetworkKey, source: Quantum
   return roster;
 }
 
-/** The version `value` gives, for the next roster to pass (13.6): 0 when it gives none that can be
- * passed. One of 2^53 - 1 can only be forged, and nothing could be numbered above it. */
-export function versionToPass(value: unknown): number {
-  const v = isPlainObject(value) ? value.version : undefined;
-  return Number.isSafeInteger(v) && (v as number) > 0 && (v as number) < MAX_VERSION ? (v as number) : 0;
+/** How far above the anchor a stored version is still taken for an old build's (13.6). */
+export const VERSION_REACH = 2 ** 32;
+
+/** Whether a stored version counts as forged beside the anchor's: more than 2^32 above it, or 2^53 - 1. */
+export function countsAsForged(version: number, anchor: number): boolean {
+  return version === MAX_VERSION || version - anchor > VERSION_REACH;
+}
+
+/** The version the stored roster gives, for the next one to pass (13.6): 0 when it gives none, or one that counts as forged. */
+export function versionToPass(stored: unknown, anchor: number): number {
+  const v = isPlainObject(stored) ? stored.version : undefined;
+  return Number.isSafeInteger(v) && (v as number) > 0 && !countsAsForged(v as number, anchor) ? (v as number) : 0;
 }
 
 /** The version of the roster that follows `versions`, all of them. */
@@ -220,13 +242,13 @@ export function signAs(
   const self = signer.identity.identity.id;
   const moved = isMoved(prev);
   // Of an unmoved roster's entries none keeps a pq, but a member that joins now brings its own.
-  const members = next.members.map((m) => (moved || m.id === next.joining ? { ...m } : withoutPq(m))).sort((a, b) => compareIds(a.id, b.id));
+  const members = next.members.map((m) => (moved || m.id === next.joining ? { ...m } : plainEntry(m)) as QuantumMember).sort((a, b) => compareIds(a.id, b.id));
   const own = members.find((m) => m.id === self);
   if (!own) throw invalid('the primary is not a member of the roster');
   if (own.pq === undefined) own.pq = signer.identity.pq;
   else if (own.pq !== signer.identity.pq) throw new WrongKeyError("this node's entry lists another ML-DSA key");
   const body: Body = {
-    ...bodyOf(prev as QuantumRoster),
+    ...carriedOver(prev),
     version: next.version,
     issuedAt: Math.max(next.now, prev.issuedAt),
     relay: next.relay ?? prev.relay,
@@ -237,7 +259,7 @@ export function signAs(
   if (!moved && fullSize(body) > MAX_ROSTER_BYTES) {
     // Too big to move until members are removed: signed as section 3 has it.
     const { networkKeyPq: _k, ...unmoved } = body;
-    return signBody({ ...unmoved, members: members.map(withoutPq) }, signer.network, signer.source);
+    return signBody({ ...unmoved, members: members.map(plainEntry) }, signer.network, signer.source);
   }
   return signBody(body, signer.network, signer.source);
 }
@@ -252,7 +274,8 @@ export function checkSigner(prev: Roster, signer: QuantumSigner): void {
 export type RosterChange =
   /** A member paired or admitted. Without its pq digest it is refused. */
   | { kind: 'add'; member: QuantumMember }
-  | { kind: 'remove'; id: string }
+  /** Members revoked, resigned or expired, several at once if they go together (13.5.1). */
+  | { kind: 'remove'; ids: readonly string[] }
   /** Members that enrolled (13.5), several at once if they came together. */
   | { kind: 'record'; members: readonly { id: string; pq: string }[] }
   /** This node becomes the primary (section 3.1). */
@@ -290,15 +313,19 @@ export function nextRoster(prev: Roster, change: RosterChange, signer: QuantumSi
       const entry = newEntry(change.member);
       if (held.some((m) => m.id === entry.id)) throw invalid(`${entry.id} is a member already`);
       members = [...held, entry];
-      const size = fullSize({ ...bodyOf(prev as QuantumRoster), members });
+      const carried = carriedOver(prev);
+      const size = fullSize({ ...carried, members: [...carried.members, entry] });
       if (size > MAX_ROSTER_BYTES) throw new RosterFullError(size);
       joining = entry.id;
       break;
     }
     case 'remove':
-      if (change.id === self) throw invalid('the primary does not remove itself');
-      if (!held.some((m) => m.id === change.id)) throw invalid(`${change.id} is not a member`);
-      members = held.filter((m) => m.id !== change.id);
+      if (change.ids.length === 0) return null;
+      for (const id of change.ids) {
+        if (id === self) throw invalid('the primary does not remove itself');
+        if (!held.some((m) => m.id === id)) throw invalid(`${id} is not a member`);
+      }
+      members = held.filter((m) => !change.ids.includes(m.id));
       break;
     case 'record': {
       if (!isMoved(prev)) throw invalid('nobody is recorded in a network that has not moved');
@@ -425,7 +452,7 @@ export interface Start {
 export function startOn(stored: unknown, anchor: Roster | null, networkKeyPq?: string): Start {
   const network = isPlainObject(stored) && typeof stored.network === 'string' ? stored.network : undefined;
   let held = anchor;
-  if (held) {
+  if (held !== null) {
     if (!isValidMoved(held)) throw invalid('the anchor is not a valid moved roster');
     if (network !== undefined && held.network !== network) held = null;
     else if (networkKeyPq !== undefined && networkKeyPqOf(held) !== networkKeyPq) held = null;

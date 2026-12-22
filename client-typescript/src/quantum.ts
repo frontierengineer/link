@@ -9,6 +9,7 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { b64u, concat, EMPTY, utf8 } from './bytes.js';
 import { hkdf, sha256 } from './crypto.js';
+import { parseJson } from './json.js';
 import { identityFromSeed, networkKeyFromSeed, type Identity, type NetworkKey } from './identity.js';
 
 export const KEM_PUBLIC_BYTES = 1184;
@@ -22,6 +23,9 @@ export const PQ_DIGEST_BYTES = 32;
 export const SIGN_CONTEXT = {
   roster: 'frontier-link/2/roster',
   register: 'frontier-link/2/register',
+  sessionInit: 'frontier-link/2/session-init',
+  sessionResp: 'frontier-link/2/session-resp',
+  enrol: 'frontier-link/2/enrol',
 } as const;
 
 const KEY_LABEL = utf8('frontier-link/2/pq-key');
@@ -109,6 +113,26 @@ export function mldsaVerify(sig: Uint8Array, message: Uint8Array, publicKey: Uin
 export function pqDigest(publicKey: Uint8Array): Uint8Array {
   if (publicKey.length !== MLDSA_PUBLIC_BYTES) throw new TypeError(`ml-dsa public key must be ${MLDSA_PUBLIC_BYTES} bytes`);
   return sha256(concat(KEY_LABEL, publicKey));
+}
+
+/** The suite byte of section 13's handshake and pairing messages. */
+export const SUITE = 0x02;
+
+/** The pre-shared key of 13.4 and 13.7: `secret` is what `ct` holds for `ek`, `extra` what else goes in. */
+export function hybridPsk(label: string, secret: Uint8Array, ek: Uint8Array, ct: Uint8Array, extra: Uint8Array = EMPTY): Uint8Array {
+  const ikm = concat(secret, extra);
+  try {
+    return hkdf(ikm, EMPTY, concat(utf8(label), sha256(concat(ek, ct))), 32);
+  } finally {
+    ikm.fill(0);
+  }
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** The JSON a message carries. Throws when it is not UTF-8 (a byte order mark is not JSON either) or not JSON. */
+export function jsonOf(bytes: Uint8Array): unknown {
+  return parseJson(strictUtf8.decode(bytes));
 }
 
 /** A node's identity with the ML-DSA key its seed also yields. */

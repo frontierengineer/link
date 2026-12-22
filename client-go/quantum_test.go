@@ -254,6 +254,9 @@ type quantumVectors struct {
 				Version                              int64
 				Moved                                bool
 				Sha256                               string
+				Skip                                 []int
+				Extra                                []json.RawMessage
+				Fields                               bool
 			}
 			Valid []struct {
 				Name                       string
@@ -280,9 +283,10 @@ type quantumVectors struct {
 		Next []struct {
 			Name, Prev, IdentitySeed, NetworkSeed string
 			Change                                struct {
-				Kind, ID, Relay string
-				Member          json.RawMessage
-				Members         []struct{ ID, Pq string }
+				Kind, Relay string
+				Ids         []string
+				Member      json.RawMessage
+				Members     []struct{ ID, Pq string }
 			}
 			Now, Above    int64
 			Roster        *string
@@ -303,7 +307,7 @@ type quantumVectors struct {
 		Starting []struct {
 			Name                                string
 			Stored, Anchor, Starts, AnchorAfter *string
-			NetworkKeyPq                        string
+			NetworkKeyPq, AnchorInvalid, Error  string
 			Disbelieved                         bool
 		}
 		Resigning struct {
@@ -313,27 +317,20 @@ type quantumVectors struct {
 				Taken               bool
 			}
 		}
-		Returning struct {
-			Cases []struct {
-				Name, Anchor, Stored, IdentitySeed, NetworkSeed string
-				Now, Above                                      int64
-				Given                                           *answersVector
-				Lapsed, Waits                                   bool
-				Sessions                                        map[string]bool
-				Start                                           returnState
-				Steps                                           []struct {
-					Answer, Leave   string
-					Resign, Message string
-					Yes, Restart    bool
-					returnState
-				}
-			}
-			Settling struct {
-				Anchor, Stored string
-				Cases          []struct {
-					Roster  string
-					Settles bool
-				}
+		Returning []struct {
+			Name, Anchor, Stored, IdentitySeed, NetworkSeed string
+			Now, Above                                      int64
+			Given                                           *answersVector
+			Lapsed, Waits                                   bool
+			Sessions                                        map[string]bool
+			Start                                           returnState
+			Steps                                           []struct {
+				Answer, Leave, Error   string
+				Resign, Message        string
+				Yes, Restart           bool
+				Arrives, Outcome       string
+				Remove, Unsigned, Gone []string
+				returnState
 			}
 		}
 	}
@@ -343,6 +340,7 @@ type returnState struct {
 	Open    []string
 	Answers answersVector
 	Roster  *string
+	Sha256  string
 }
 
 func loadQuantum(t *testing.T) *quantumVectors {
@@ -512,12 +510,24 @@ func quantumRosters(t *testing.T, v *quantumVectors) map[string]*Roster {
 			u.Relay = "wss://r.example/" + strings.Repeat("a", c.RelayBytes-16)
 		}
 		r := &Roster{UnsignedRoster: u}
-		for _, q := range crowd[:c.Members] {
+		for i, q := range crowd[:c.Members] {
+			if slices.Contains(c.Skip, i) {
+				continue
+			}
 			m := MemberFromIdentity(q.Identity)
-			if c.Moved {
+			if c.Moved || c.Fields {
 				m = m.withPq(q.pq)
 			}
+			if c.Fields {
+				m.extra = with(m.extra, "k", 1)
+			}
 			r.Members = append(r.Members, m)
+		}
+		for _, raw := range c.Extra {
+			r.Members = append(r.Members, memberFromJSON(t, raw))
+		}
+		if c.Fields {
+			r.extra = map[string]any{"note": "n"}
 		}
 		sortMembers(r.Members)
 		if c.Moved {
@@ -639,7 +649,7 @@ func TestQuantumChanges(t *testing.T) {
 		if c.Change.Kind == "place" {
 			got, err = placeQuantum(prev, hx(t, c.NetworkSeed), c.Change.Relay, c.Now, fixedSource{})
 		} else {
-			change := rosterChange{kind: kinds[c.Change.Kind], id: c.Change.ID, record: map[string]string{}}
+			change := rosterChange{kind: kinds[c.Change.Kind], ids: c.Change.Ids, record: map[string]string{}}
 			if c.Change.Member != nil {
 				change.member = memberFromJSON(t, c.Change.Member)
 			}
@@ -706,19 +716,28 @@ func TestQuantumAcceptanceAndStarting(t *testing.T) {
 		}
 	}
 	for _, c := range v.Quantum.Starting {
+		if c.Error != "" {
+			anchor := at(c.Anchor)
+			for _, bad := range v.Quantum.Rosters.Invalid {
+				if c.AnchorInvalid != "" && bad.Name == c.AnchorInvalid {
+					anchor, _ = DecodeRoster(bad.Roster)
+				}
+			}
+			if _, err := startOn(at(c.Stored), anchor, ""); string(CodeOf(err)) != c.Error {
+				t.Errorf("%s: %v", c.Name, err)
+			}
+			if _, err := beginReturn(anchor, at(c.Stored), strings.Repeat("a", 26), nil); string(CodeOf(err)) != c.Error {
+				t.Errorf("%s, a return: %v", c.Name, err)
+			}
+			continue
+		}
 		s, err := startOn(at(c.Stored), at(c.Anchor), c.NetworkKeyPq)
 		if err != nil || s.roster != at(c.Starts) || s.anchor != at(c.AnchorAfter) || s.disbelieved != c.Disbelieved {
 			t.Errorf("%s: %+v, %v", c.Name, s, err)
 		}
 	}
-	if len(v.Quantum.Acceptance) != 9 || len(v.Quantum.Starting) != 11 {
+	if len(v.Quantum.Acceptance) != 9 || len(v.Quantum.Starting) != 16 {
 		t.Fatal("cases missing")
-	}
-	// A corrupt anchor is the caller's mistake, never a reason to go back to classical trust.
-	broken := rosters["moved, all recorded"].Clone()
-	broken.Version = 99
-	if _, err := startOn(rosters["unmoved"], broken, ""); CodeOf(err) != CodeInvalid {
-		t.Errorf("a corrupt anchor: %v", err)
 	}
 }
 
@@ -732,101 +751,140 @@ func questionName(q returnQuestion) string {
 func TestQuantumReturn(t *testing.T) {
 	v := loadQuantum(t)
 	rosters := quantumRosters(t, v)
-	if len(v.Quantum.Returning.Cases) < 12 {
+	if len(v.Quantum.Returning) < 45 {
 		t.Fatal("cases missing")
 	}
-	for _, c := range v.Quantum.Returning.Cases {
-		s := &quantumSigner{identity: mustQuantum(t, c.IdentitySeed), network: mustQuantumNetwork(t, c.NetworkSeed), source: fixedSource{}}
-		anchor, stored := rosters[c.Anchor], rosters[c.Stored]
-		var given *returnAnswers
-		if c.Given != nil {
-			a := returnAnswers(*c.Given)
-			given = &a
-		}
-		start, err := beginReturn(anchor, stored, s.identity.ID(), given)
-		if err != nil || (start.waiting != nil) != c.Waits || start.above != c.Above || (start.lapsed != nil) != c.Lapsed {
-			t.Errorf("%s: %+v, %v", c.Name, start, err)
-			continue
-		}
-		if start.waiting == nil {
-			continue
-		}
-		w := start.waiting
-		check := func(want returnState) {
-			t.Helper()
-			open := []string{}
-			for _, q := range w.open() {
-				open = append(open, questionName(q))
+	sameAs := func(t *testing.T, got *Roster, want returnState, what string) {
+		t.Helper()
+		switch {
+		case got == nil:
+			if want.Roster != nil || want.Sha256 != "" {
+				t.Errorf("%s: nothing signed", what)
 			}
-			if !slices.Equal(open, want.Open) {
-				t.Errorf("%s: open %v, want %v", c.Name, open, want.Open)
+		case want.Sha256 != "":
+			if d := rosterDigest(t, got); d != want.Sha256 {
+				t.Errorf("%s: digest %s", what, d)
 			}
-			a, b := w.answers, want.Answers
-			if a.Version != b.Version || !maps.Equal(a.Added, b.Added) || !maps.Equal(a.Removed, b.Removed) || !slices.Equal(a.Gone, b.Gone) ||
-				(a.Relay == nil) != (b.Relay == nil) || a.Relay != nil && *a.Relay != *b.Relay {
-				t.Errorf("%s: answers %+v, want %+v", c.Name, a, b)
-			}
-			signed, err := w.settle(s, c.Now)
-			if err != nil || (signed != nil) != (want.Roster != nil) {
-				t.Errorf("%s: settle: %v, %v", c.Name, signed != nil, err)
-			} else if signed != nil && !bytes.Equal(jcsOf(t, signed), jcsOf(t, rosters[*want.Roster])) {
-				t.Errorf("%s: another roster than recorded", c.Name)
-			}
-		}
-		check(c.Start)
-		for id, yes := range c.Sessions {
-			if w.sessionWith(id) != yes {
-				t.Errorf("%s: session with %s", c.Name, id)
-			}
-		}
-		for _, step := range c.Steps {
-			switch {
-			case step.Restart:
-				// Through JSON, as an application stores them.
-				raw, _ := json.Marshal(w.answers)
-				var back returnAnswers
-				if err := json.Unmarshal(raw, &back); err != nil {
-					t.Fatal(err)
-				}
-				again, err := beginReturn(anchor, stored, s.identity.ID(), &back)
-				if err != nil || again.waiting == nil || again.lapsed != nil {
-					t.Fatalf("%s: restart: %+v, %v", c.Name, again, err)
-				}
-				w = again.waiting
-			case step.Resign != "":
-				if w.resign(w.self, []byte(step.Message)) != nil {
-					t.Errorf("%s: taken from another's session", c.Name)
-				}
-				if w = w.resign(step.Resign, []byte(step.Message)); w == nil {
-					t.Fatalf("%s: the resign was not taken", c.Name)
-				}
-				if w.resign(step.Resign, []byte(step.Message)) != nil {
-					t.Errorf("%s: taken with no session left", c.Name)
-				}
-			case step.Leave != "":
-				w, err = w.leave(step.Leave)
-			default:
-				i := slices.IndexFunc(w.open(), func(q returnQuestion) bool { return questionName(q) == step.Answer })
-				if i < 0 {
-					t.Fatalf("%s: %s is not open", c.Name, step.Answer)
-				}
-				w, err = w.answer(w.open()[i], step.Yes)
-			}
-			if err != nil {
-				t.Fatalf("%s: %v", c.Name, err)
-			}
-			check(step.returnState)
+		case want.Roster == nil:
+			t.Errorf("%s: something signed", what)
+		case !bytes.Equal(jcsOf(t, got), jcsOf(t, rosters[*want.Roster])):
+			t.Errorf("%s: another roster than recorded", what)
 		}
 	}
-	c := v.Quantum.Returning.Settling
-	start, err := beginReturn(rosters[c.Anchor], rosters[c.Stored], rosters[c.Anchor].Primary, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, x := range c.Cases {
-		if start.waiting.settledBy(rosters[x.Roster]) != x.Settles {
-			t.Errorf("settled by %s: not %v", x.Roster, x.Settles)
+	names := func(qs []returnQuestion) []string {
+		out := []string{}
+		for _, q := range qs {
+			out = append(out, questionName(q))
 		}
+		return out
+	}
+	for _, c := range v.Quantum.Returning {
+		t.Run(c.Name, func(t *testing.T) {
+			s := &quantumSigner{identity: mustQuantum(t, c.IdentitySeed), network: mustQuantumNetwork(t, c.NetworkSeed), source: fixedSource{}}
+			anchor, stored := rosters[c.Anchor], rosters[c.Stored]
+			var given *returnAnswers
+			if c.Given != nil {
+				a := returnAnswers(*c.Given)
+				given = &a
+			}
+			start, err := beginReturn(anchor, stored, s.identity.ID(), given)
+			if err != nil || (start.waiting != nil) != c.Waits || start.above != c.Above || (start.lapsed != nil) != c.Lapsed {
+				t.Fatalf("%+v, %v", start, err)
+			}
+			if start.waiting == nil {
+				return
+			}
+			w := start.waiting
+			check := func(want returnState, what string) {
+				t.Helper()
+				if open := names(w.open()); !slices.Equal(open, want.Open) {
+					t.Errorf("%s: open %v, want %v", what, open, want.Open)
+				}
+				a, b := w.answers, want.Answers
+				if a.Version != b.Version || !maps.Equal(a.Added, b.Added) || !maps.Equal(a.Removed, b.Removed) || !slices.Equal(a.Gone, b.Gone) ||
+					(a.Relay == nil) != (b.Relay == nil) || a.Relay != nil && *a.Relay != *b.Relay {
+					t.Errorf("%s: answers %+v, want %+v", what, a, b)
+				}
+				signed, err := w.settle(s, c.Now)
+				if err != nil {
+					t.Fatalf("%s: settle: %v", what, err)
+				}
+				sameAs(t, signed, want, what)
+			}
+			check(c.Start, "at the start")
+			for id, yes := range c.Sessions {
+				if w.sessionWith(id) != yes {
+					t.Errorf("session with %s", id)
+				}
+			}
+			for i, step := range c.Steps {
+				what := fmt.Sprintf("step %d", i+1)
+				switch {
+				case step.Arrives != "":
+					a, err := w.arrives(rosters[step.Arrives])
+					if err != nil || string(a.outcome) != step.Outcome || !slices.Equal(a.remove, step.Remove) || !slices.Equal(a.unsigned, step.Unsigned) {
+						t.Fatalf("%s: %+v, %v", what, a, err)
+					}
+					switch a.outcome {
+					case arrivalPrimaryNoMore:
+						if !slices.Equal(names(a.open), step.Open) || !slices.Equal(a.gone, step.Gone) {
+							t.Errorf("%s: handed back %v, %v", what, names(a.open), a.gone)
+						}
+						continue
+					case arrivalSettles:
+						var next *Roster
+						if len(a.remove) > 0 {
+							if next, err = quantumNext(rosters[step.Arrives], rosterChange{kind: changeRemove, ids: a.remove}, s, c.Now, 0); err != nil {
+								t.Fatal(err)
+							}
+						}
+						sameAs(t, next, step.returnState, what)
+						continue
+					case arrivalNewAnchor:
+						w = a.waiting
+					}
+				case step.Restart:
+					// Through JSON, as an application stores them.
+					raw, _ := json.Marshal(w.answers)
+					var back returnAnswers
+					if err := json.Unmarshal(raw, &back); err != nil {
+						t.Fatal(err)
+					}
+					again, err := beginReturn(w.anchor, stored, s.identity.ID(), &back)
+					if err != nil || again.waiting == nil || again.lapsed != nil {
+						t.Fatalf("%s: restart: %+v, %v", what, again, err)
+					}
+					w = again.waiting
+				case step.Resign != "":
+					if w.resign(w.self, []byte(step.Message)) != nil {
+						t.Errorf("%s: taken from another's session", what)
+					}
+					if w = w.resign(step.Resign, []byte(step.Message)); w == nil {
+						t.Fatalf("%s: the resign was not taken", what)
+					}
+					if w.resign(step.Resign, []byte(step.Message)) != nil {
+						t.Errorf("%s: taken with no session left", what)
+					}
+				case step.Leave != "":
+					if w, err = w.leave(step.Leave); err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+					if again, err := w.leave(step.Leave); err != nil || again != w || w.sessionWith(step.Leave) {
+						t.Errorf("%s: said twice: %v", what, err)
+					}
+				default:
+					kind, id, _ := strings.Cut(step.Answer, " ")
+					next, err := w.answer(returnQuestion{kind: questionKind(kind), member: RosterMember{ID: id}}, step.Yes)
+					if string(CodeOf(err)) != step.Error {
+						t.Fatalf("%s: %v, want %q", what, err, step.Error)
+					}
+					if err == nil {
+						w = next
+					}
+				}
+				check(step.returnState, what)
+			}
+		})
 	}
 	// A resign is judged by who signed it, and not by its time.
 	if len(v.Quantum.Resigning.Cases) < 11 {
@@ -838,6 +896,16 @@ func TestQuantumReturn(t *testing.T) {
 		}
 	}
 	// What is refused: the primary itself, a stranger, a second word on one that has left.
+	c := v.Quantum.Returning[0]
+	for _, x := range v.Quantum.Returning {
+		if x.Name == "everything confirmed" {
+			c = x
+		}
+	}
+	start, err := beginReturn(rosters[c.Anchor], rosters[c.Stored], rosters[c.Anchor].Primary, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := start.waiting
 	if _, err := w.leave(w.self); CodeOf(err) != CodeInvalid {
 		t.Errorf("the primary leaves: %v", err)
@@ -855,50 +923,6 @@ func TestQuantumReturn(t *testing.T) {
 	}
 }
 
-// An addition confirmed past the limit is refused, and the question stands (13.6).
-func TestQuantumReturnRosterFull(t *testing.T) {
-	v := loadQuantum(t)
-	rosters := quantumRosters(t, v)
-	anchor := rosters["290, moved"]
-	net := mustQuantumNetwork(t, v.Quantum.Rosters.CrowdNetworkSeed)
-	stored := anchor.Clone()
-	stored.extra, stored.Version = nil, 2
-	extra := mustQuantum(t, v.Quantum.Keys[3].Seed)
-	i := slices.IndexFunc(stored.Members, func(m RosterMember) bool { return m.ID != anchor.Primary })
-	gone := stored.Members[i].ID
-	stored.Members[i] = MemberFromIdentity(extra.Identity)
-	for j, m := range stored.Members {
-		stored.Members[j] = plainEntry(m)
-	}
-	sortMembers(stored.Members)
-	stored, err := signBody(stored, net, fixedSource{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	start, err := beginReturn(anchor, stored, anchor.Primary, nil)
-	if err != nil || len(start.waiting.open()) != 2 {
-		t.Fatalf("%+v, %v", start, err)
-	}
-	added, removed := start.waiting.open()[0], start.waiting.open()[1]
-	if removed.member.ID != gone {
-		t.Fatal("another member removed")
-	}
-	if _, err := start.waiting.answer(added, true); CodeOf(err) != CodeRosterFull {
-		t.Fatalf("the 291st: %v", err)
-	}
-	w, err := start.waiting.answer(removed, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if w, err = w.answer(added, true); err != nil {
-		t.Fatal(err)
-	}
-	r, err := w.settle(&quantumSigner{identity: mustQuantum(t, v.Quantum.Rosters.CrowdPrimarySeed), network: net}, 1)
-	if err != nil || len(r.Members) != 290 || !slices.Equal(r.unrecorded(), []string{extra.ID()}) {
-		t.Errorf("settled: %v", err)
-	}
-}
-
 func TestQuantumWrongKey(t *testing.T) {
 	v := loadQuantum(t)
 	rosters := quantumRosters(t, v)
@@ -912,7 +936,7 @@ func TestQuantumWrongKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := r.Members[slices.IndexFunc(r.Members, func(m RosterMember) bool { return m.ID != r.Primary })].ID
-	for _, c := range []rosterChange{{kind: changeMove}, {kind: changeRemove, id: other}} {
+	for _, c := range []rosterChange{{kind: changeMove}, {kind: changeRemove, ids: []string{other}}} {
 		if _, err := quantumNext(stolen, c, s, 1, 0); CodeOf(err) != codeWrongKey {
 			t.Errorf("change %d: %v", c.kind, err)
 		}

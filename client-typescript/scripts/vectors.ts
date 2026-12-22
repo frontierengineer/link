@@ -35,6 +35,7 @@ import {
 import { originOf, registerSigningBytes, resignSigningBytes } from '../src/signed.js';
 import { initPayload, nextStamp, sessionPrologue } from '../src/sessions.js';
 import { bytesToBigint, deriveW, scalarFromRandom, scalarTo32, Spake2 } from '../src/spake2.js';
+import { buildExchanges } from './quantum-exchange-vectors.js';
 import { buildQuantum } from './quantum-vectors.js';
 import rfc9382 from '../test/vectors/rfc9382.json' with { type: 'json' };
 
@@ -493,6 +494,7 @@ export function buildVectors(): unknown {
     parse: parseCases,
   };
 
+  const quantum = buildQuantum();
   return {
     description:
       'Link protocol v1 vectors produced by the TypeScript client (client-typescript/scripts/vectors.ts). Byte strings are lowercase hex unless the field name ends in B64u or the spec puts them in JSON as b64u.',
@@ -538,7 +540,7 @@ export function buildVectors(): unknown {
     handshakeStamps,
     frames,
     sessionMessages,
-    quantum: buildQuantum(),
+    quantum: { ...quantum, ...buildExchanges(quantum.rosters.named) },
   };
 }
 

@@ -1042,17 +1042,27 @@ new roster for valid, as long as it is handed the whole of it (13.6 has the case
   other stored roster it does not believe: an old build may have taken it on a classical signature
   alone. A member then starts on the anchor; so does a primary, which has a rule of its own for
   what the stored roster changed (13.6). An anchor of another network is ignored. What a node does
-  whose stored roster is not valid, and that has no anchor, is in 13.8.
+  whose stored roster is not valid, and that has no anchor, is in 13.8. An anchor that is there but
+  is not a valid moved roster is damaged: the client does not start, and fails with a caller's
+  error (`invalid`) that says so. It never goes on as if it had been given none, for that would
+  take it back before the crossing without a word (13.9); an application starts it without one only
+  when a person who has been told this says so.
 - **Every roster a new primary signs is moved.** Whatever the change (a member added, removed or
   recorded, a claim of the primary), it adds `networkKeyPq`, `signaturePq` and its own `pq` where
   they are absent. It keeps every other `pq` of a moved roster, and leaves out every `pq` an
-  unmoved one carries: those members enrol. A new node that is the primary and holds a roster that
-  is not moved, or has not its own `pq`, signs the next version for that alone when it starts, and
-  publishes it. That is all there is to **moving a network**. There are two exceptions: a network
-  too big to move, below, and placing.
+  unmoved one carries: those members enrol. It does so too when the roster it signs must stay
+  unmoved, below. Fields that this document does not define, the roster's own and those of its
+  entries, go from a moved roster into the next as they were: they may be a later version's. From
+  an unmoved roster it carries none of them, as it carries no `pq`: a classical key alone vouches
+  for them, and the first moved roster would put the ML-DSA key's word behind what a forger wrote.
+  A new node that is the primary and holds a roster that is not moved, or has not its own `pq`,
+  signs the next version for that alone when it starts, and publishes it. That is all there is to
+  **moving a network**. There are two exceptions: a network too big to move, below, and placing.
 - **Placing** (section 3.2) still changes `relay` alone, since it has no identity to record: a
   moved roster is signed with both keys, an unmoved one with one, and is moved when its primary
-  starts. A network a new client creates is moved from version 1.
+  starts. Since nothing else changes, a `pq` in an unmoved roster, or a field this document does
+  not define, stays where it is, and still has a classical key's word alone. A network a new client
+  creates is moved from version 1.
 - A new primary never changes or removes a `pq` its anchor has: a member whose key must change is
   revoked and paired again. It never adds an unrecorded member, with one exception: a member an old
   build added while it ran in the primary's place, once a person has confirmed it (13.6). It
@@ -1063,8 +1073,9 @@ new roster for valid, as long as it is handed the whole of it (13.6 has the case
   roster's **full size**, its JCS length counted
   - with `networkKeyPq`, `signaturePq` and `signature`, and with a `pq` in every entry, whether or
     not they are there yet;
-  - with `version` and `issuedAt` at 16 digits each, and `relay` at its length in bytes but no less
-    than 213, whether the network is placed or not.
+  - with `version` and `issuedAt` at 16 digits each, and `relay` at its length in bytes as JCS
+    writes it, in UTF-8 with its escapes and without the quotes, but no less than 213, whether the
+    network is placed or not.
 
   A new primary adds a member, by pairing, by admission or when it creates the network, only if the
   next roster's full size is at most **65000 bytes**. The limit is a size and not a count, so that
@@ -1081,13 +1092,15 @@ new roster for valid, as long as it is handed the whole of it (13.6 has the case
 - **Past the limit** the primary refuses as section 3 has it refuse, with the error
   **`roster-full`**: to its application when it asks for a pairing code, an admission or a new
   network, and to a newcomer whose code was opened while there was still room, as 13.7 says.
-- **A network already above the limit** (an old primary may have taken it to about 440) cannot
-  move until members are removed. Its new primary tells its application so when it starts,
-  `roster-full` with how many must go, and signs what it must (a revocation, a placing, a claim)
-  unmoved, as section 3 has it, until the first roster whose full size fits: that one is moved.
-  Meanwhile nobody can join, nobody enrols, no member is recorded, and a new member's proof of who
-  it is rests on classical keys (13.4). The members stay paired, but its new members and its old
-  ones cannot open ordinary sessions with each other (13.6). There is no other way round: an
+- **A network already above the limit** (an old primary may have taken it to about 440) cannot move
+  until members are removed. Its new primary tells its application so when it starts, `roster-full`
+  with how many must go (what the full size is over 65000 by, divided by 198 and rounded up; the
+  full size is that of the roster it would sign, without the fields it leaves out, so each entry is
+  198 and the number is exact), and signs what it must (a revocation, a placing, a claim) unmoved,
+  as section 3 has it, until the first roster whose full size fits: that one is moved. Meanwhile
+  nobody can join, nobody enrols, no member is recorded, and a new member's proof of who it is
+  rests on classical keys (13.4). The members stay paired, but its new members and its old ones
+  cannot open ordinary sessions with each other (13.6). There is no other way round: an
   installation is one person's devices, and none is expected near this size.
 
 ### 13.4 Sessions
@@ -1468,26 +1481,44 @@ within that id's own budget, and takes for a hint (section 7.4).
   connected to new relays and trusted by new members until the new build has returned and a person
   has confirmed it, below. A new relay closes the old build itself `4007`, which it retries: until
   the new build returns the network has no primary there.
-- **When the new build returns** to a primary, it has its anchor, and perhaps a stored roster that
-  is newer and not to be believed (13.3): the old build took rosters on a classical signature
-  alone, so what that one changed may be a person's doing or a quantum attacker's. If the stored
-  one is newer than the anchor and valid by section 3, the primary compares the two: ids added, ids
-  removed, another `relay`. (If it is not, the primary goes on from its anchor, and only numbers
-  its next roster above both.) For an id in both, the anchor's entry stands, whole, whatever the
-  stored one says, so that members that were recorded stay recorded though the old build dropped
-  the fields (the Rust client drops them all).
+- **When the new build returns** to a primary, which here is any node started with the network
+  seed, whether its anchor names it primary or it is about to claim that (section 3.1), it has its
+  anchor, and perhaps a stored roster that is newer and not to be believed (13.3): the old build
+  took rosters on a classical signature alone, so what that one changed may be a person's doing or
+  a quantum attacker's. If the stored one is newer than the anchor and valid by section 3, the
+  primary compares the two: ids added, ids removed, another `relay`. (If it is not, the primary
+  goes on from its anchor, and only numbers its next roster above both.) For an id in both, the
+  anchor's entry stands, whole, whatever the stored one says, so that members that were recorded
+  stay recorded though the old build dropped the fields (the Rust client drops them all). Two
+  things in the stored roster are told to the application and not asked about, since no answer
+  could change what is signed: that it does not list this node, or names another primary, for a
+  node started with the network seed is the primary whoever was named, and a person who has given
+  that part to another node starts this one without the seed; and that its `relay` is `""`, for a
+  placed network is never unplaced, so the anchor's relay stands.
   - *Nothing differs*, as when the old build only signed the roster anew: it signs the next roster
     at once, from the anchor.
   - *Something differs*: it signs **nothing** yet. It tells its application each difference, and
     the application asks a person about each: was this device added, was that one removed, by you?
     When all are answered, it signs one roster: the anchor's members, less the removals confirmed,
     plus the additions confirmed, with the relay confirmed. An added member goes in with its `id`,
-    `ed25519` and `x25519` alone, without any `pq` it carried, and enrols. If the additions pass
-    13.3's limit, that answer is refused `roster-full`, and the person chooses again.
+    `ed25519` and `x25519` alone, without any `pq` it carried, and enrols. The roster's `issuedAt`
+    is the later of now and the anchor's: the stored one's is not believed.
+  - *Room.* An answer is weighed when it is given, against the anchor's members less the removals
+    confirmed so far, plus the additions confirmed so far, less the members revoked or resigned in
+    the wait, with the relay as answered so far. One that takes that past 13.3's limit is refused
+    `roster-full`: it is not kept, and its question stays open. So an addition refused now may fit
+    once a removal is confirmed, and an application asks about the removals first. Until the last
+    question is answered any answer may be given anew. The order decides only when an answer is
+    refused, not what the same answers sign. Answers given back at a start, or compared again with
+    a newer anchor (below), are weighed once, all together, never one by one; if they no longer
+    fit, the additions among them are open again.
 
   Either roster is moved, and numbered above both the anchor and the stored one. (A stored version
-  of 2^53 − 1 can only be forged; the next is then numbered above the anchor alone, and old members
-  and old relays that took the forged one can take no other.)
+  **more than 2^32 above the anchor's**, or of 2^53 − 1, **counts as forged**: at one roster a
+  second an old build would need 136 years to get so far. The next is then numbered above the
+  anchor alone, or a forger could leave the network at its last number, 2^53 − 1, with none to
+  follow; a forged version that is passed takes it at most 2^32 nearer. Old members and old relays
+  that took one that is not passed take no other until the network's numbers reach it.)
 - **Why it waits**, rather than signing the anchor at once and the rest later. An old member the
   old build had paired would be missing from that first roster, closed `4008` for it, and lost for
   good, though it was paired honestly; and a member the old build had rightly revoked would be
@@ -1496,28 +1527,42 @@ within that id's own budget, and takes for a hint (section 7.4).
 - **While it waits**, the primary runs on its anchor, registers with it, and holds sessions only
   with ids that the anchor and the stored roster both list: it drops an init from any other id
   unanswered. It enrols nobody, and a pairing code or an admission asked of it fails with an error
-  of its own, `unconfirmed`, that says what is waiting. A valid moved roster newer than both, with
-  the anchor's `networkKeyPq`, settles them if one arrives: another holder of the network seed
-  signed it.
-- **What it stores while it waits: nothing.** The client hands its application no roster to store,
-  neither its anchor nor any other, until the new one is signed or another has settled the
-  questions. The application would write it over the old build's stored roster; after a restart
-  nothing would differ any more, and the primary would sign from the anchor at once, which closes
-  the members the old build had honestly paired. So the questions outlast a restart: the anchor and
-  the stored roster are both still there, and are compared again. Answers already given are handed
-  to the application to store beside the anchor, with the version of the stored roster they are
-  about, and are given back at the start. For another stored roster (an old build ran again) they
-  count for nothing, and the application is told which they were, revocations above all, so that
-  they can be asked for again.
-- **Who leaves while it waits.** A revocation asked of the primary is taken as the answer for that
-  id: *removed*, whether the id is in the anchor, in the stored roster or in both. A `resign` is
-  taken the same way, when it is valid by 13.8 and comes over a session that is not bare;
-  the member has signed it, so nobody else need confirm it. The primary ends its sessions with that
-  id and holds none from then on, and the member is off the roster that is signed when every
-  question is answered, at once if this was the last. Until then the member is still listed, at the
-  relay and with the others, and the primary says so to whoever asked: a revocation that waits has
-  not reached them. The member that resigned is not closed yet either, so its own call may end by
-  its timeout; the resignation stands.
+  of its own, `unconfirmed`, that says what is waiting. A valid moved roster newer than the anchor,
+  with the anchor's `networkKeyPq`, is to be believed if one arrives: another holder of the network
+  seed signed it. It **settles** the questions if it is newer than the stored one too, or if the
+  stored one's version counts as forged, above. Otherwise it takes the anchor's place, stored as
+  the anchor and as that alone, and the comparison is made again with the answers given so far:
+  from the older anchor the primary would undo what the newer one changed. An answer about a
+  difference that is gone falls away, but a revocation or a `resign` taken in the wait never does;
+  it stands, whatever the comparison. So it does where the questions are settled: if the roster
+  that settled them lists that member and still names this node primary, the primary signs the next
+  one without it at once. If the roster that arrives names another primary where the anchor named
+  this node, section 3.1 holds instead, whether or not that roster settles the questions: this node
+  is the primary no more, signs nothing, and tells its application which
+  questions were left open, and which revocations and resignations it had taken, so that they can
+  be asked of the new primary.
+- **What it stores while it waits: nothing.** The client hands its application no roster to store
+  in the stored one's place, neither its anchor nor any other, until the new one is signed or
+  another has settled the questions. The application would write it over the old build's stored
+  roster; after a restart nothing would differ any more, and the primary would sign from the anchor
+  at once, which closes the members the old build had honestly paired. So the questions outlast a
+  restart: the anchor and the stored roster are both still there, and are compared again. Answers
+  already given are handed to the application to store beside the anchor, with the version of the
+  stored roster they are about, and are given back at the start. For another stored roster (an old
+  build ran again) they count for nothing, and the application is told which they were, revocations
+  above all, so that they can be asked for again.
+- **Who leaves while it waits.** A revocation asked of the primary is taken at once, and needs no
+  confirming: *removed*, whether the id is in the anchor, in the stored roster or in both. If a
+  question is open about that id, this is its answer, in place of any given before, and if it was
+  the last one open the roster is signed at once. A `resign` is taken the same way, when it is
+  valid by 13.8; the member has signed it. But it can never answer a question: it comes over a
+  session, the primary holds those only with ids that both rosters list, and about these nothing is
+  asked. So a `resign`, like the revocation of an id in both, leaves the open questions open, and
+  the member is off the roster that is signed when they are answered. Both are kept with the
+  answers given. The primary ends its sessions with that id and holds none from then on. Until the
+  roster is signed the member is still listed, at the relay and with the others, and the primary
+  says so to whoever asked: a revocation that waits has not reached them. The member that resigned
+  is not closed yet either, so its own call may end by its timeout; the resignation stands.
 
 #### 13.6.1 Handover sessions
 
@@ -1700,12 +1745,16 @@ minute.
 - **Admission by public key** (section 5.4) takes the newcomer's pq digest beside its two keys.
   Without it the primary refuses (`invalid`). The same goes for members named when a network is
   created.
-- **Resigning** keeps the message of section 7.3, its `ts` and `sig` included, but the primary no
-  longer judges the `ts`. It takes a `resign` only inside that member's own session, which 13.4 has
-  already authenticated, so nobody else can bring one, old or new. Two registered nodes may be 10
-  minutes apart (section 7.1), and section 7.3's 5 minutes would refuse such a member every time.
-  An unrecorded member of a moved network enrols first. A member still on the old build has no
-  session with a new primary to resign on, so it updates first, or is revoked.
+- **Resigning** keeps the message of section 7.3, its `ts` and `sig` included. The primary takes
+  one only inside a session of 13.4 that is not bare, with `node` the member whose session it is,
+  `ts` an integer and `sig` valid over both. It does not hold the `ts` against its clock: two
+  registered nodes may be 10 minutes apart (section 7.1), and section 7.3's 5 minutes would refuse
+  a member further off than that every time. Nothing is lost by it, for only a holder of the
+  member's own keys can open that session, so nobody else can bring a `resign`, old or new. A
+  client sends one only when its application asks it to resign, and never one it made before, so an
+  old one cannot undo a later pairing. An unrecorded member of a moved network enrols first. A
+  member still on the old build has no session with a new primary to resign on, so it updates
+  first, or is revoked.
 
 **Registering.** A new node adds two fields to `register`: `"key":"<b64u, 1952 bytes>"`, its ML-DSA
 public key, and `"sigPq":"<b64u>"`, ML-DSA (context `frontier-link/2/register`) over the same bytes
@@ -1725,7 +1774,14 @@ changes nothing a client asks of a peer. It does as section 4.1 says, but for th
   is valid by section 3 and fails only this is **set aside**: it is never adopted, the relay's own
   stays the effective roster, and nobody is closed on the strength of it. If the relay has no
   roster of the network, it closes `4007`. (An old build put back on a primary signs such rosters,
-  13.6, and `4008` would stop it for good.)
+  13.6, and `4008` would stop it for good.) A node that presents a newer roster which is set aside,
+  and is let in by the relay's own, gets `registered` with the version of the relay's, lower than
+  its own, and no roster with it: it could not accept an older one. A client learns nothing from a
+  lower `rosterVersion` and changes nothing for it.
+- *Step 6*, whoever brings it. A newer roster that passes step 5 is adopted, and those it leaves
+  out are closed, even if the node that presented it is then refused, by step 7 or after it: the
+  roster is proven by its own signatures, and any member may deliver it (section 4.1). Only a relay
+  that has no roster of the network keeps none from a node that the roster does not list.
 - *Step 7* judges by the effective roster, as ever: setting a roster aside admits nobody whom the
   relay's own does not list. A node that only a roster set aside lists is closed `4007`, and any
   other node not listed `4008`.
@@ -1735,7 +1791,11 @@ changes nothing a client asks of a peer. It does as section 4.1 says, but for th
   and is not checked.
 - *A pushed roster* that would be set aside is answered `bad_request` and closes nothing.
 - *The compact record* (section 9) keeps the digest of `networkKeyPq` and each member's `pq`. A
-  roster that would restore the full one must have the same.
+  roster of the same version that would restore the full one must have the same, the same member
+  ids and the same `primary`, and be valid by the pq rules, `signaturePq` verified, if the record
+  is of a moved one. Otherwise the record stays as it is, and the node is judged by it: whoever had
+  broken the network's Ed25519 key could else have the relay hold, and hand out as proof, a roster
+  with another `relay` or other keys that no new member believes.
 
 **Without a roster.** A new node whose stored roster is not valid, and that has no anchor (its
 application dropped the fields of a moved roster it did not know, 13.6), registers without one, at
@@ -1774,7 +1834,9 @@ new relay closes a node whose `register` had a `key`, it sends it, where it can,
   was revoked, resigned or expired: `{"type":"roster","roster":{ ... }}`, the effective roster, if
   the relay holds it in full. (So a removed member sees the ids and public keys of those who joined
   up to then; no secret is among them. A node that registered without a roster has shown no sign of
-  ever having been a member, and is sent none.)
+  ever having been a member, and is sent none. Neither has one whose roster fails section 3 or is
+  another network's, which step 5 closes: anyone can write such a roster. One whose own newer
+  roster was adopted and leaves it out holds the proof already, and is sent none either.)
 - before `4005`, if the `register` that replaces it had a `sigPq`:
   `{"type":"replaced","challenge":"<b64u>","ts":1790000000000,"sig":"<b64u>","sigPq":"<b64u>"}`,
   that `register`'s own.
@@ -1878,7 +1940,7 @@ As found on 22 December 2026. "Reviewed" is said only where a review was found.
 |---|---|---|---|
 | Go | `crypto/mlkem`, standard library since Go 1.24 | `crypto/mldsa`, standard library since Go 1.27 | ML-KEM was in Trail of Bits' audit of Go's cryptography (2025). ML-DSA came after it; no independent audit found. Both modules are on Go 1.27.1 |
 | Rust | `aws-lc-rs` 1.20.0 | `aws-lc-rs` 1.20.0, which signs from a seed and with a context | AWS's maintained library over AWS-LC; it needs a C compiler, as `ring`, which the crate already uses, does. It takes no ML-KEM key from its seed `d || z`, only the expanded 2400-byte key, lets nobody fix `m`, and signs hedged only: 13.11 allows for that. Pure Rust: `ml-kem` 0.3.8 and `ml-dsa` 0.1.3, which can do these, but whose own pages say they were never independently audited; advisories against `ml-dsa` were fixed before 0.1.0 |
-| TypeScript | `@noble/post-quantum` 0.8.0 | `@noble/post-quantum` 0.8.0 | Same author as the `@noble` packages in use. Audited by its author only (0.6.1, April 2026), and tested against NIST's vectors. No independent audit |
+| TypeScript | `@noble/post-quantum` 0.7.1 | `@noble/post-quantum` 0.7.1 | Same author as the `@noble` packages in use. Audited by its author only (0.6.1, April 2026), and tested against NIST's vectors. No independent audit. 0.8.0 was out, but less than two weeks old, so the version before it is the one pinned |
 
 **What an unaudited library can cost.** `@noble/post-quantum` is used because both halves of every
 use stand together: if its ML-KEM or its ML-DSA were wrong, X25519 and Ed25519 are still there,
@@ -1951,19 +2013,35 @@ So an implementation keeps its handshake apart from where `ek`, `ct`, `K` and si
    with no relay URL and with ones of 212, 213 and 214 bytes; adding the 290th member taken and the
    291st refused `roster-full`; 290 members placed at a URL of 213 bytes, and at one of 214 refused
    `roster-full`; an unmoved roster of 300 members, from which nine revocations are signed unmoved
-   and the tenth moved.
+   and the tenth moved; a relay URL with a character that JCS escapes; how many must go, of a
+   network whose entries carry other fields too, which do not count.
 5. **Acceptance.** Pinning at the first moved roster; then a newer unmoved roster, and one with
    another `networkKeyPq`, both refused. A moving, before and after, of an unmoved roster with a
-   `pq` in an entry, which is left out. A member starting with an anchor beside a newer stored
-   roster: unmoved, on the anchor; moved with the same `networkKeyPq`, on the stored one, and
-   `revoked` if that does not list it. A primary returning to a stored roster that differs from the
-   anchor only in version and in lacking every `pq`, signed at once; and to one that adds a member
-   with a `pq`, removes one and has another `x25519` for a third, for which nothing is signed until
-   each is answered, with the roster signed for each answer; the same after a restart in the middle
-   of the wait, with one answer given and with none, where no roster has been handed over for
-   storing and the same questions stand; a revocation and a `resign` during the wait, each taken as
-   the answer for its id, and each signing at once when it is the last. A placing of a moved roster
-   and of an unmoved one. A `resign` whose `ts` is 10 minutes from the primary's clock, taken.
+   `pq` in an entry, which is left out, and is left out too of the next one a network above the
+   limit signs unmoved; fields this document does not define, the roster's and an entry's, kept
+   from a moved roster to the next, left out of the first moved one and of the next one signed
+   unmoved, and kept in placing. An anchor that is not a valid moved roster, refused `invalid`. A
+   member starting with an anchor beside a newer stored roster: unmoved, on the anchor; moved with
+   the same `networkKeyPq`, on the stored one, and `revoked` if that does not list it. A primary
+   returning to a stored roster that differs from the anchor only in version and in lacking every
+   `pq`, signed at once; and to one that adds a member with a `pq`, removes one and has another
+   `x25519` for a third, for which nothing is signed until each is answered, with the roster signed
+   for each answer; the same after a restart in the middle of the wait, with one answer given and
+   with none, where no roster has been handed over for storing and the same questions stand; a
+   revocation of an id a question is open about, which is its answer and signs at once when it is
+   the last; a revocation and a `resign` of an id in both, which leave the questions open and take
+   the member off the roster signed in the end; an addition refused `roster-full`, and taken once a
+   removal is confirmed, with a restart after that, which keeps both answers; a stored roster that
+   leaves out the primary, one that names another and one with `relay` `""`, nothing asked for any
+   of these; a stored version 2^32 above the anchor's, passed, and one of one more and one of 2^53
+   − 1, numbered above the anchor alone; a moved roster that arrives in the wait: newer than both,
+   settling; newer than the anchor alone, taking its place with the questions compared again, or
+   settling where the stored version counts as forged; one that lists a member revoked in the wait,
+   settling or not, after which that member is off the next roster signed; one that names another
+   primary, after which nothing is asked or signed and the revocations taken are told; an addition
+   that fits only because a member was revoked or resigned in the wait; `issuedAt` with a clock
+   behind the anchor's, and with a stored one far ahead. A placing of a moved roster and of an
+   unmoved one. A `resign` whose `ts` is 10 minutes from the primary's clock, taken.
 6. **Noise.** Public vectors for `IKpsk2` and `NNpsk2` with this suite.
 7. **Sessions.** One whole handshake: every input, `prologue`, `psk`, `M1`, `M2`, both frame
    bodies, the handshake hash, both transport keys and the first message each way. Refused, with
@@ -1992,7 +2070,7 @@ So an implementation keeps its handshake apart from where `ek`, `ct`, `K` and si
    added; 75 seconds between them added and 76 not; the primary off for 40 days, waiting for
    answers, and unregistered, nothing added; a restart with the counts, and one without them, from
    0; an enrolment taken as the count ends, kept; a client that sees no pings, counting by its
-   `usage` asks; two that expire in one roster.
+   `usage` asks; two that expire together, both gone from the one next roster, a single version up.
 10. **Pairing.** One whole exchange with its frames as cut; a wrong code, failing at P2 for the
     newcomer and at P3 for the primary; P1 in one, two and three pieces; an empty piece, first and
     last; P1 and P2 a byte short, a byte long and with another first byte; one over the limit; a P4
@@ -2007,13 +2085,17 @@ So an implementation keeps its handshake apart from where `ek`, `ct`, `K` and si
     with another `networkKeyPq`, each presented and pushed against a moved one held, with nobody
     closed; a node that only the roster set aside lists; a member the held roster has removed,
     presenting an older one; one without a roster. A member revoked, one resigned and one expired,
-    each sent the roster before its `4008`, and a node that showed no roster sent none. For the
-    client: a bare `4008` and a bare `4005`, both retried; each with its proof, both final; a
-    `replaced` with either signature wrong, not final; one made from the client's own earlier
-    registration, with its clock set back and a restart in between, not final. For a client without
-    a roster: one that lists it, taken; one from before it joined, one of a version below its
-    stored one and one with another key for it, none taken and none final; a holder of the network
-    seed that knows no version, signing nothing until confirmed.
+    each sent the roster before its `4008`, and a node that showed no roster, an invalid one or
+    another network's sent none. A newer roster adopted though its presenter does not prove itself;
+    one set aside from a node the relay's own lists, answered with the lower version and no roster.
+    A compact record: restored by its own roster, and not by one of the same version, ids and
+    digests whose `signaturePq` does not verify. For the client: a bare `4008` and a bare `4005`,
+    both retried; each with its proof, both final; a `replaced` with either signature wrong, not
+    final; one made from the client's own earlier registration, with its clock set back and a
+    restart in between, not final. For a client without a roster: one that lists it, taken; one
+    from before it joined, one of a version below its stored one and one with another key for it,
+    none taken and none final; a holder of the network seed that knows no version, signing nothing
+    until confirmed.
 12. **Pacing**, on a clock of the test's: the handshakes in flight, their order, timeouts and waits
     at `R` of 0, 16384 and 1048576.
 13. **The crossing**, in `test/`, against real old builds: an old network moved with nobody pairing

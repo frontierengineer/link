@@ -204,7 +204,7 @@ export function placeNetwork(opts: { roster: Roster; networkSeed: Uint8Array; re
 }
 
 /** Why `m` is not a roster member entry, or `null` when it is. */
-function memberProblem(m: unknown): string | null {
+export function memberProblem(m: unknown): string | null {
   if (!isPlainObject(m)) return 'member is not an object';
   if (!isNodeId(m.id)) return 'member id is not a node id';
   let ed: Uint8Array;
@@ -218,7 +218,7 @@ function memberProblem(m: unknown): string | null {
   return null;
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 

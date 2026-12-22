@@ -45,6 +45,7 @@ type Server struct {
 	poll    *poller // nil: every connection keeps a reader goroutine
 
 	ipRegister, ipPair, ipNetworks *ipLimiter
+	mldsaVerifications             atomic.Int64 // made since the start (section 13.8 bounds who causes one)
 
 	limits   atomic.Pointer[netLimits]          // the defaults (limits_file.go)
 	origins  atomic.Pointer[map[string]*origin] // copied on write, under reloadMu

@@ -33,6 +33,7 @@ type Roster struct {
 	NetworkKey ed25519.PublicKey // signs the roster; Network is derived from it
 	Primary    ID                // the member named primary, the one holding the network seed
 	Members    []Member
+	Moved      *Moved          // of a moved roster (section 13.3), its digests; nil for an unmoved one
 	Raw        json.RawMessage // as received, to hand to a member that holds an older one
 }
 
@@ -62,8 +63,17 @@ func SigningInput(roster map[string]any) ([]byte, error) {
 }
 
 // ParseRoster parses raw JSON and checks every validity rule of section 3, the signature
-// included. A nil error means the roster is valid.
+// included. A nil error means the roster is valid by them: section 13's are ParsePresented's.
 func ParseRoster(raw []byte) (*Roster, error) {
+	p, err := ParsePresented(raw)
+	if err != nil {
+		return nil, err
+	}
+	return p.Roster, nil
+}
+
+// ParsePresented is ParseRoster for a roster whose pq rules are to be judged as well (CheckPQ).
+func ParsePresented(raw []byte) (*Presented, error) {
 	tree, err := ParseJSON(raw)
 	if err != nil {
 		return nil, err
@@ -157,7 +167,9 @@ func ParseRoster(raw []byte) (*Roster, error) {
 	if !VerifyEd25519(r.NetworkKey, msg, sig) {
 		return nil, errors.New("roster: signature does not verify")
 	}
-	return r, nil
+	p := &Presented{Roster: r, tree: obj}
+	p.formErr = p.readPQ()
+	return p, nil
 }
 
 func keyField(m map[string]any, name string) (ed25519.PublicKey, error) {

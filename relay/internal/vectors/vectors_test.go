@@ -120,3 +120,59 @@ func TestVectorsVerify(t *testing.T) {
 		}
 	}
 }
+
+// Section 13's block: every key, roster and registration in it as the relay's own verification
+// has it, and every relay case about rosters the file gives.
+func TestQuantumVectorsVerify(t *testing.T) {
+	raw, err := os.ReadFile(committed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f file
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	q := f.Quantum
+	for _, kv := range q.Keys {
+		seed, _ := link.B64u.DecodeString(kv.Seed)
+		k, err := link.DeriveMLDSA(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := link.PQDigestOf(k.PublicKey().Bytes())
+		if b64(k.PublicKey().Bytes()) != kv.MLDSA || b64(d[:]) != kv.PQ {
+			t.Errorf("ML-DSA key of %s disagrees", kv.NodeID)
+		}
+	}
+	rosters := map[string]bool{"": true}
+	verdicts := map[[2]bool]int{}
+	for _, rv := range q.Rosters {
+		rosters[rv.Name] = true
+		p, err := link.ParsePresented(rv.Roster)
+		if (err == nil) != rv.Valid {
+			t.Errorf("%s: by section 3: %v", rv.Name, err)
+		}
+		if pq := err == nil && p.CheckPQ() == nil; pq != rv.ValidPq {
+			t.Errorf("%s: by section 13: %v", rv.Name, pq)
+		}
+		verdicts[[2]bool{rv.Valid, rv.ValidPq}]++
+	}
+	if verdicts[[2]bool{true, true}] < 5 || verdicts[[2]bool{true, false}] < 4 || verdicts[[2]bool{false, false}] == 0 {
+		t.Errorf("verdicts: %v", verdicts)
+	}
+	for _, g := range q.Registrations {
+		dec := func(s string) []byte { b, _ := link.B64u.DecodeString(s); return b }
+		msg := link.RegisterMessage(g.Network, g.Node, dec(g.Challenge), g.Ts, g.Origin)
+		if b64(msg) != g.Message || !ed25519.Verify(dec(g.Ed25519), msg, dec(g.Sig)) {
+			t.Errorf("%s: message or sig", g.Description)
+		}
+		if link.VerifyMLDSA(dec(g.Key), msg, dec(g.SigPq), link.ContextRegisterPQ) != g.ValidPq {
+			t.Errorf("%s: sigPq", g.Description)
+		}
+	}
+	for _, c := range q.Relay {
+		if !rosters[c.Held] || !rosters[c.Roster] || !rosters[c.Told] {
+			t.Errorf("%s: names a roster the file does not have", c.Name)
+		}
+	}
+}

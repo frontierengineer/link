@@ -85,6 +85,7 @@ type file struct {
 	Ed25519       []ed25519Vector      `json:"ed25519"`
 	Registrations []registrationVector `json:"registrations"`
 	Frames        []frameVector        `json:"frames"`
+	Quantum       *Quantum             `json:"quantum"`
 }
 
 var b64 = link.B64u.EncodeToString
@@ -356,6 +357,11 @@ func Generate() ([]byte, error) {
 		Sent:        hex.EncodeToString(append(append([]byte{1, 0x08}, a.ID[:]...), control...)),
 		Delivered:   hex.EncodeToString(append(append([]byte{1, 0x03}, b.ID[:]...), control...)),
 	})
+
+	var err error
+	if f.Quantum, err = quantum(ks, ns); err != nil {
+		return nil, err
+	}
 
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)

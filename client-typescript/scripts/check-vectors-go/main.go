@@ -1,5 +1,5 @@
 // Independent cross-check of spec/vectors/client.json with Go's standard
-// library and flynn/noise: keys, ids, signatures, pairing transport, Noise IK.
+// library and flynn/noise: keys, ids, signatures, pairing transport, Noise IK, and section 13 (quantum.go).
 // Run from this directory: go run . [path to client.json]
 package main
 
@@ -258,6 +258,8 @@ func main() {
 			dv.Get("n") == d["network"] && dv.Get("c") == d["code"] && dv.Get("r") == d["relay"], "the default code's parameters carry no i")
 		check(d["link"] == "frontier://pair?"+d["params"].(string), "the default code's link wraps its parameters")
 	}
+
+	checkQuantum(v["quantum"].(map[string]any))
 
 	if fails > 0 {
 		fmt.Println(fails, "failures")

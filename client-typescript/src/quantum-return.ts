@@ -1,0 +1,163 @@
+// A primary's return (section 13.6): its anchor, and beside it a roster an old build stored that
+// is newer and not to be believed. What differs is asked of a person, and one roster is signed
+// when every question is answered. Pure functions; no connection uses them yet, and index.ts
+// exports none of this.
+
+import { InvalidError, RosterFullError } from './errors.js';
+import {
+  checkSigner,
+  fullSize,
+  isValidMoved,
+  networkKeyPqOf,
+  resignHolds,
+  signAs,
+  versionAfter,
+  versionToPass,
+  type QuantumMember,
+  type QuantumRoster,
+  type QuantumSigner,
+} from './quantum-roster.js';
+import { MAX_ROSTER_BYTES, rosterProblem, type Roster, type RosterMember } from './roster.js';
+
+/** One difference: was this done by a person? */
+export type ReturnQuestion =
+  /** The stored roster lists a member the anchor does not. */
+  | { kind: 'added'; id: string; member: RosterMember }
+  /** The anchor lists a member the stored roster does not. */
+  | { kind: 'removed'; id: string; member: RosterMember }
+  | { kind: 'relay'; relay: string; was: string };
+
+/** The answers given so far, in JSON: the application stores them beside the anchor. */
+export interface ReturnAnswers {
+  /** The version of the stored roster they are about. */
+  version: number;
+  added: Record<string, boolean>;
+  removed: Record<string, boolean>;
+  relay?: boolean;
+  /** Members revoked, or that resigned, during the wait: an answer that stands. */
+  gone: string[];
+}
+
+export interface Return {
+  readonly anchor: QuantumRoster;
+  readonly stored: Roster;
+  readonly answers: ReturnAnswers;
+  /** The primary itself, about which nothing is asked. */
+  readonly self: string;
+}
+
+export interface ReturnStart {
+  /** What is to be settled before anything is signed; `null` when the stored roster asks nothing. */
+  waiting: Return | null;
+  /** Answers given about another stored roster: they count for nothing, and are asked for again. */
+  lapsed: ReturnAnswers | null;
+  /** The version the next roster must pass, besides the anchor's. */
+  above: number;
+}
+
+const plainEntry = (m: RosterMember): RosterMember => ({ id: m.id, ed25519: m.ed25519, x25519: m.x25519 });
+const listed = (r: Roster, id: string) => r.members.some((m) => m.id === id);
+
+/** What a primary that starts on its anchor makes of the roster stored beside it. */
+export function beginReturn(anchor: QuantumRoster, stored: unknown, self: string, given: ReturnAnswers | null = null): ReturnStart {
+  if (!isValidMoved(anchor)) throw new InvalidError('the anchor is not a valid moved roster');
+  const above = versionToPass(stored);
+  const compared =
+    rosterProblem(stored) === null &&
+    (stored as Roster).network === anchor.network &&
+    (stored as Roster).version > anchor.version &&
+    !(isValidMoved(stored) && networkKeyPqOf(stored) === anchor.networkKeyPq);
+  if (!compared) return { waiting: null, lapsed: given, above };
+  const version = (stored as Roster).version;
+  const current = given !== null && given.version === version;
+  let waiting: Return = { anchor, stored: stored as Roster, self, answers: { version, added: {}, removed: {}, gone: [] } };
+  if (current) {
+    // Each is taken by the same rules as when it was given.
+    for (const id of given.gone) waiting = leaveDuringReturn(waiting, id);
+    for (const q of openQuestions(waiting)) {
+      const yes = q.kind === 'relay' ? given.relay : Object.hasOwn(given[q.kind], q.id) ? given[q.kind][q.id] : undefined;
+      if (typeof yes === 'boolean') waiting = answerReturn(waiting, q, yes);
+    }
+  }
+  return { waiting, lapsed: current ? null : given, above };
+}
+
+function allQuestions(r: Return): ReturnQuestion[] {
+  const out: ReturnQuestion[] = [];
+  for (const m of r.stored.members) if (m.id !== r.self && !listed(r.anchor, m.id)) out.push({ kind: 'added', id: m.id, member: plainEntry(m) });
+  for (const m of r.anchor.members) if (m.id !== r.self && !listed(r.stored, m.id)) out.push({ kind: 'removed', id: m.id, member: plainEntry(m) });
+  // A placed network is never unplaced (section 3.2), so a stored roster without a relay asks nothing.
+  if (r.stored.relay !== '' && r.stored.relay !== r.anchor.relay) out.push({ kind: 'relay', relay: r.stored.relay, was: r.anchor.relay });
+  return out;
+}
+
+/** The questions no answer is given to yet. */
+export function openQuestions(r: Return): ReturnQuestion[] {
+  return allQuestions(r).filter((q) =>
+    q.kind === 'relay' ? r.answers.relay === undefined : !Object.hasOwn(r.answers[q.kind], q.id) && !r.answers.gone.includes(q.id),
+  );
+}
+
+/** The members and relay the answers so far give; a member whose removal is not confirmed counts. */
+function settledSoFar(r: Return): { members: QuantumMember[]; relay: string } {
+  const { added, removed, relay, gone } = r.answers;
+  const yes = (o: Record<string, boolean>, id: string) => Object.hasOwn(o, id) && o[id] === true;
+  return {
+    members: [
+      ...r.anchor.members.filter((m) => !gone.includes(m.id) && !yes(removed, m.id)),
+      // Without any pq it carried: it enrols.
+      ...r.stored.members.filter((m) => !gone.includes(m.id) && !listed(r.anchor, m.id) && yes(added, m.id)).map(plainEntry),
+    ],
+    relay: relay === true ? r.stored.relay : r.anchor.relay,
+  };
+}
+
+/** Takes an answer. One that takes the roster past its limit is refused (RosterFullError), and the question stands. */
+export function answerReturn(r: Return, q: ReturnQuestion, yes: boolean): Return {
+  const asked = allQuestions(r).some((x) => x.kind === q.kind && (x.kind === 'relay' || x.id === (q as { id: string }).id));
+  if (!asked) throw new InvalidError('nothing of the kind is asked');
+  if (q.kind !== 'relay' && r.answers.gone.includes(q.id)) throw new InvalidError(`${q.id} is revoked or has resigned already`);
+  const answers = q.kind === 'relay' ? { ...r.answers, relay: yes } : { ...r.answers, [q.kind]: { ...r.answers[q.kind], [q.id]: yes } };
+  const next: Return = { ...r, answers };
+  const size = fullSize({ ...r.anchor, ...settledSoFar(next) });
+  const before = fullSize({ ...r.anchor, ...settledSoFar(r) });
+  if (size > MAX_ROSTER_BYTES && size > before) throw new RosterFullError(size);
+  return next;
+}
+
+/** A revocation asked of the primary while it waits: the answer for that id. */
+export function leaveDuringReturn(r: Return, id: string): Return {
+  if (id === r.self) throw new InvalidError('the primary does not remove itself');
+  if (!listed(r.anchor, id) && !listed(r.stored, id)) throw new InvalidError(`${id} is not a member`);
+  if (r.answers.gone.includes(id)) return r;
+  return { ...r, answers: { ...r.answers, gone: [...r.answers.gone, id] } };
+}
+
+/** A `resign` that came inside `from`'s own session: the answer for that id, or `null`, not taken. */
+export function resignDuringReturn(r: Return, from: string, json: string): Return | null {
+  return sessionDuringReturn(r, from) && resignHolds(r.anchor, from, json) ? leaveDuringReturn(r, from) : null;
+}
+
+/** Whether the primary holds sessions with `id` while it waits. */
+export function sessionDuringReturn(r: Return, id: string): boolean {
+  return listed(r.anchor, id) && listed(r.stored, id) && !r.answers.gone.includes(id);
+}
+
+/** The one roster that settles it, or `null` while a question is open. */
+export function settleReturn(r: Return, signer: QuantumSigner, now: number): QuantumRoster | null {
+  if (openQuestions(r).length > 0) return null;
+  if (signer.identity.identity.id !== r.self) throw new InvalidError('this node is not the primary');
+  checkSigner(r.anchor, signer);
+  return signAs(signer, r.anchor, { ...settledSoFar(r), version: versionAfter(r.anchor.version, versionToPass(r.stored)), now });
+}
+
+/** Whether a roster that arrives settles the questions: another holder of the network seed signed it. */
+export function settlesReturn(r: Return, candidate: unknown): candidate is QuantumRoster {
+  return (
+    isValidMoved(candidate) &&
+    candidate.network === r.anchor.network &&
+    candidate.networkKeyPq === r.anchor.networkKeyPq &&
+    candidate.version > r.anchor.version &&
+    candidate.version > r.stored.version
+  );
+}

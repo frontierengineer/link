@@ -35,6 +35,7 @@ import {
 import { originOf, registerSigningBytes, resignSigningBytes } from '../src/signed.js';
 import { initPayload, nextStamp, sessionPrologue } from '../src/sessions.js';
 import { bytesToBigint, deriveW, scalarFromRandom, scalarTo32, Spake2 } from '../src/spake2.js';
+import { buildQuantum } from './quantum-vectors.js';
 import rfc9382 from '../test/vectors/rfc9382.json' with { type: 'json' };
 
 export const VECTORS_PATH = fileURLToPath(new URL('../../spec/vectors/client.json', import.meta.url));
@@ -537,6 +538,7 @@ export function buildVectors(): unknown {
     handshakeStamps,
     frames,
     sessionMessages,
+    quantum: buildQuantum(),
   };
 }
 

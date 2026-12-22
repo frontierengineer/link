@@ -76,6 +76,7 @@ type conn struct {
 	origin    string          // used once, to check the registration signature
 	originRef *origin         // the origin it dialled, if the limits file names it; fixed
 	challenge [32]byte
+	hasKey    bool   // its register had an ML-DSA key (section 13.8); set before it is registered
 	early     []byte // bytes read past the upgrade request, consumed before the socket
 
 	// Owned by the reader.
@@ -456,6 +457,11 @@ func (c *conn) beginCloseLocked(flush bool) bool {
 
 // closeWith closes the connection with a WebSocket close code (0: none, the peer is gone).
 func (c *conn) closeWith(code int, reason string, flush bool) {
+	c.closeAfter(code, reason, flush, nil)
+}
+
+// closeAfter is closeWith with a last message written before the close frame.
+func (c *conn) closeAfter(code int, reason string, flush bool, last farewell) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if !c.beginCloseLocked(flush) {
@@ -466,6 +472,9 @@ func (c *conn) closeWith(code int, reason string, flush bool) {
 	}
 	if i := closeIndex(code); i >= 0 {
 		c.s.closes[i].Add(1)
+	}
+	if last != nil {
+		c.pq = append(c.pq, outFrame{b: last, kind: kindData})
 	}
 	c.closeFrame = ws.NewCloseFrameBody(ws.StatusCode(code), reason)
 	// Bounds the frame being written now (if the peer is not reading), the flush and the

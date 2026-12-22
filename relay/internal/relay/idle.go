@@ -57,17 +57,22 @@ func (h *ownerHeap) Pop() any {
 // rosterCost estimates the memory a held roster takes: the signed bytes and the parsed
 // entries of a full roster, or the entries alone of a compact one.
 func rosterCost(r *link.Roster) int64 {
-	if r.Raw == nil {
-		return 64 + 56*int64(len(r.Members))
+	pq := int64(0)
+	if r.Moved != nil {
+		pq = 64 + 33*int64(len(r.Moved.Members))
 	}
-	return 64 + int64(len(r.Raw)) + 88*int64(len(r.Members))
+	if r.Raw == nil {
+		return 64 + 56*int64(len(r.Members)) + pq
+	}
+	return 64 + int64(len(r.Raw)) + 88*int64(len(r.Members)) + pq
 }
 
 // compactRoster keeps of r what judges membership: its network, version and member ids, and
 // which of them is the primary. A member's id is derived from its key, so the id alone admits
-// only the holder of that key.
+// only the holder of that key. Of a moved roster it also keeps the digests of the network's and
+// the members' ML-DSA keys (section 13.8).
 func compactRoster(r *link.Roster) *link.Roster {
-	c := &link.Roster{Network: r.Network, Version: r.Version, Primary: r.Primary, Members: make([]link.Member, len(r.Members))}
+	c := &link.Roster{Network: r.Network, Version: r.Version, Primary: r.Primary, Members: make([]link.Member, len(r.Members)), Moved: r.Moved}
 	for i, m := range r.Members {
 		c.Members[i] = link.Member{ID: m.ID}
 	}

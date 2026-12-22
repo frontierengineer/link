@@ -30,7 +30,7 @@ func TestHelloAnnouncesItsFeatures(t *testing.T) {
 	if err := ws.ReadJSON(&hello); err != nil {
 		t.Fatal(err)
 	}
-	if f, _ := hello["features"].([]any); hello["type"] != "hello" || len(f) != 2 || f[0] != "control" || f[1] != "shaping" {
+	if f, _ := hello["features"].([]any); hello["type"] != "hello" || len(f) != 3 || f[0] != "control" || f[1] != "shaping" || f[2] != "pq" {
 		t.Fatalf("hello %v", hello)
 	}
 }

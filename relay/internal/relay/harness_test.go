@@ -262,16 +262,22 @@ func (c *client) closeCode(timeout time.Duration) int {
 		if err == nil {
 			continue
 		}
-		var ce *websocket.CloseError
-		if errors.As(err, &ce) {
-			return ce.Code
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			c.t.Fatalf("connection still open after %v", timeout)
-		}
-		return -1
+		return closeCodeOf(c.t, err)
 	}
+}
+
+// closeCodeOf is the close code a read ended with, as closeCode has it.
+func closeCodeOf(t testing.TB, err error) int {
+	t.Helper()
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal("connection still open")
+	}
+	return -1
 }
 
 func (c *client) expectClose(code int) {

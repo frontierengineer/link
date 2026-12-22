@@ -100,6 +100,13 @@ The relay is meant to be thin: bandwidth should be the only thing that limits it
   answer charged.
 - **Rosters** are verified with an in-tree RFC 8785 canonicaliser (`internal/link`), checked
   against the RFC's examples.
+- **Quantum safety** (section 13.8): `hello` lists the feature `pq`. A moved roster is held to its
+  ML-DSA-65 signature as well, and once a network has one, a newer roster without the same
+  network key is set aside: never adopted, closing nobody. A member the roster records proves its
+  own ML-DSA key when it registers. Go's `crypto/mldsa` verifies, holding no lock, and only for a
+  register whose Ed25519 signature, time and roster already hold: at most once for the roster and
+  once for the member. A node whose register had a `key` is told why it is closed
+  (`internal/relay/farewell.go`); any other is served and closed as before.
 
 `LINK_TEST_NO_PARK=1 go test ./internal/relay` runs the suite with a reader goroutine per
 connection; CI runs it both ways.
@@ -108,4 +115,5 @@ connection; CI runs it both ways.
 
 `go run ./cmd/vectors` writes [`spec/vectors/relay.json`](../spec/vectors/relay.json): keys and
 ids from fixed seeds, valid and invalid signed rosters with their JCS bytes, registration
-signatures, and routed frames. `go test ./...` fails if the committed file differs.
+signatures, routed frames, and (`quantum`) section 13's keys, rosters and registrations with what a
+relay does with each. `go test ./...` fails if the committed file differs.

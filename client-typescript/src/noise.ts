@@ -1,12 +1,13 @@
 // A Noise Protocol engine (revision 34) for the 25519_ChaChaPoly_SHA256 suite.
 // Sessions use IK (section 7.1); NN, KK and XX exist so the engine can be
 // proven byte for byte against the cacophony vectors on every token branch.
-// Structure and names mirror Noise sections 5.1-5.3.
+// IKpsk2 and NNpsk2 are section 13's, and no connection uses them yet.
+// Structure and names mirror Noise sections 5.1-5.3, and 9 for the psk token.
 
 import { concat, EMPTY, utf8 } from './bytes.js';
 import { hkdfNoise, open, seal, sha256, x25519Dh, x25519Generate, x25519Public, type KeyPair } from './crypto.js';
 
-export type Token = 'e' | 's' | 'ee' | 'es' | 'se' | 'ss';
+export type Token = 'e' | 's' | 'ee' | 'es' | 'se' | 'ss' | 'psk';
 
 export interface MessagePattern {
   readonly dir: '->' | '<-';
@@ -54,6 +55,22 @@ export const PATTERNS = {
       { dir: '->', tokens: ['e'] },
       { dir: '<-', tokens: ['e', 'ee', 's', 'es'] },
       { dir: '->', tokens: ['s', 'se'] },
+    ],
+  },
+  IKpsk2: {
+    name: 'IKpsk2',
+    preMessages: [{ dir: '<-', tokens: ['s'] }],
+    messages: [
+      { dir: '->', tokens: ['e', 'es', 's', 'ss'] },
+      { dir: '<-', tokens: ['e', 'ee', 'se', 'psk'] },
+    ],
+  },
+  NNpsk2: {
+    name: 'NNpsk2',
+    preMessages: [],
+    messages: [
+      { dir: '->', tokens: ['e'] },
+      { dir: '<-', tokens: ['e', 'ee', 'psk'] },
     ],
   },
 } as const satisfies Record<string, HandshakePattern>;
@@ -122,6 +139,14 @@ class SymmetricState {
     this.h = sha256(concat(this.h, data));
   }
 
+  /** Noise section 5.2, for the psk token. */
+  mixKeyAndHash(ikm: Uint8Array): void {
+    const [ck, h, k] = hkdfNoise(this.ck, ikm, 3);
+    this.ck = ck!;
+    this.mixHash(h!);
+    this.cs = new CipherState(k!);
+  }
+
   encryptAndHash(plaintext: Uint8Array): Uint8Array {
     const ct = this.cs.encryptWithAd(this.h, plaintext);
     this.mixHash(ct);
@@ -152,6 +177,8 @@ export interface HandshakeOptions {
   prologue?: Uint8Array;
   s?: KeyPair;
   rs?: Uint8Array;
+  /** The 32-byte pre-shared key of a psk pattern, when it is known at the start; else `setPsk`. */
+  psk?: Uint8Array;
   /** Fixes the ephemeral private key; only for vectors and tests. */
   fixedEphemeral?: Uint8Array;
 }
@@ -161,6 +188,9 @@ export class HandshakeState {
   private readonly initiator: boolean;
   private readonly messages: readonly MessagePattern[];
   private readonly fixedEphemeral: Uint8Array | undefined;
+  /** A psk handshake: every `e` is followed by MixKey of that public key (Noise section 9.2). */
+  private readonly pskMode: boolean;
+  private psk: Uint8Array | undefined;
   private s: KeyPair | undefined;
   private e: KeyPair | undefined;
   private rs: Uint8Array | undefined;
@@ -173,6 +203,8 @@ export class HandshakeState {
     this.s = opts.s;
     this.rs = opts.rs;
     this.fixedEphemeral = opts.fixedEphemeral;
+    this.pskMode = this.messages.some((m) => m.tokens.includes('psk'));
+    if (opts.psk) this.setPsk(opts.psk);
     this.ss = new SymmetricState(`Noise_${opts.pattern.name}_25519_ChaChaPoly_SHA256`);
     this.ss.mixHash(opts.prologue ?? EMPTY);
     for (const pm of opts.pattern.preMessages) {
@@ -182,6 +214,13 @@ export class HandshakeState {
         else if (tok === 'e') this.ss.mixHash(mine ? need(this.e?.pub, 'e') : need(this.re, 're'));
       }
     }
+  }
+
+  /** Gives the pre-shared key, any time before the message whose tokens use it. */
+  setPsk(psk: Uint8Array): void {
+    if (!this.pskMode) throw new Error('noise: not a psk pattern');
+    if (psk.length !== 32) throw new Error('noise: the psk must be 32 bytes');
+    this.psk = psk.slice();
   }
 
   /** The peer's static key, once known. */
@@ -209,8 +248,11 @@ export class HandshakeState {
           : x25519Generate();
         out.push(this.e.pub);
         this.ss.mixHash(this.e.pub);
+        if (this.pskMode) this.ss.mixKey(this.e.pub);
       } else if (tok === 's') {
         out.push(this.ss.encryptAndHash(need(this.s?.pub, 's')));
+      } else if (tok === 'psk') {
+        this.ss.mixKeyAndHash(need(this.psk, 'psk'));
       } else {
         this.mixDh(tok);
       }
@@ -237,8 +279,11 @@ export class HandshakeState {
       if (tok === 'e') {
         this.re = take(32);
         this.ss.mixHash(this.re);
+        if (this.pskMode) this.ss.mixKey(this.re);
       } else if (tok === 's') {
         this.rs = this.ss.decryptAndHash(take(this.ss.hasKey() ? 48 : 32));
+      } else if (tok === 'psk') {
+        this.ss.mixKeyAndHash(need(this.psk, 'psk'));
       } else {
         this.mixDh(tok);
       }

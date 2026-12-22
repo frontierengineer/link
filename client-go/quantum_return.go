@@ -289,9 +289,9 @@ type returnArrival struct {
 	outcome arrivalOutcome
 	waiting *primaryReturn // new-anchor
 	// settles: the members revoked or resigned in the wait that the roster lists. The next one is
-	// signed without those in remove at once; those in unsigned it lists while it names another
-	// primary, so this node does not sign that.
-	remove, unsigned []string
+	// without them, and signed at once: if there are any, or, by a node about to claim, whose claim
+	// it is, if the roster names another primary.
+	remove []string
 	// primary-no-more: the questions left open, and all who were revoked or resigned.
 	open []returnQuestion
 	gone []string
@@ -301,17 +301,16 @@ func (w *primaryReturn) arrives(r *Roster) (returnArrival, error) {
 	if !r.validMoved() || r.Network != w.anchor.Network || r.networkKeyPq() != w.anchor.networkKeyPq() || r.Version <= w.anchor.Version {
 		return returnArrival{outcome: arrivalNotBelieved}, nil
 	}
-	named := r.Primary == w.self
 	// A node about to claim (section 3.1) goes on under another primary, as long as it is a member.
-	if !named && (w.anchor.Primary == w.self || r.member(w.self) == nil) {
+	if r.Primary != w.self && (w.anchor.Primary == w.self || r.member(w.self) == nil) {
 		return returnArrival{outcome: arrivalPrimaryNoMore, open: w.open(), gone: slices.Clone(w.answers.Gone)}, nil
 	}
-	if r.Version > w.stored.Version || countsAsForged(w.stored.Version, w.anchor.Version) {
+	// One of exactly the stored version, forged or not, leaves nothing to ask, but the next roster is
+	// signed above that number at once: it is the anchor, and settle signs.
+	version := w.stored.Version
+	if r.Version > version || r.Version < version && countsAsForged(version, w.anchor.Version) {
 		still := slices.DeleteFunc(slices.Clone(w.answers.Gone), func(id string) bool { return r.member(id) == nil })
-		if named {
-			return returnArrival{outcome: arrivalSettles, remove: still}, nil
-		}
-		return returnArrival{outcome: arrivalSettles, unsigned: still}, nil
+		return returnArrival{outcome: arrivalSettles, remove: still}, nil
 	}
 	next, err := compareReturn(r, w.stored, w.self, w.answers)
 	if err != nil {

@@ -218,8 +218,9 @@ for (const c of v.returning) {
           continue;
         }
         if (a.outcome === 'settles') {
-          assert.deepEqual([a.remove, a.unsigned], [step.remove, step.unsigned], what);
-          sameAs(a.remove.length ? nextRoster(a.roster, { kind: 'remove', ids: a.remove }, signer, c.now) : null, step, what);
+          assert.deepEqual(a.remove, step.remove, what);
+          const kind = a.roster.primary === self ? 'remove' : 'claim';
+          sameAs(nextRoster(a.roster, { kind, ids: a.remove }, signer, c.now), step, what);
           continue;
         }
         if (a.outcome === 'new-anchor') r = a.waiting;

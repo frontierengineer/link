@@ -278,8 +278,8 @@ export type RosterChange =
   | { kind: 'remove'; ids: readonly string[] }
   /** Members that enrolled (13.5), several at once if they came together. */
   | { kind: 'record'; members: readonly { id: string; pq: string }[] }
-  /** This node becomes the primary (section 3.1). */
-  | { kind: 'claim' }
+  /** This node becomes the primary (section 3.1). `ids`: members revoked or resigned while the claim waited (13.6). */
+  | { kind: 'claim'; ids?: readonly string[] }
   /** Nothing but moving the network, or recording the primary itself: what a primary does when it starts. */
   | { kind: 'move' };
 
@@ -293,6 +293,14 @@ function newEntry(m: QuantumMember): QuantumMember {
     throw invalid((e as Error).message);
   }
   return { id: m.id, ed25519: m.ed25519, x25519: m.x25519, pq: m.pq! };
+}
+
+function without(members: QuantumMember[], ids: readonly string[], self: string): QuantumMember[] {
+  for (const id of ids) {
+    if (id === self) throw invalid('the primary does not remove itself');
+    if (!members.some((m) => m.id === id)) throw invalid(`${id} is not a member`);
+  }
+  return members.filter((m) => !ids.includes(m.id));
 }
 
 /**
@@ -321,11 +329,7 @@ export function nextRoster(prev: Roster, change: RosterChange, signer: QuantumSi
     }
     case 'remove':
       if (change.ids.length === 0) return null;
-      for (const id of change.ids) {
-        if (id === self) throw invalid('the primary does not remove itself');
-        if (!held.some((m) => m.id === id)) throw invalid(`${id} is not a member`);
-      }
-      members = held.filter((m) => !change.ids.includes(m.id));
+      members = without(held, change.ids, self);
       break;
     case 'record': {
       if (!isMoved(prev)) throw invalid('nobody is recorded in a network that has not moved');
@@ -349,7 +353,11 @@ export function nextRoster(prev: Roster, change: RosterChange, signer: QuantumSi
     case 'claim':
     case 'move':
       if (!held.some((m) => m.id === self)) throw invalid('this node is not a member');
-      if (prev.primary !== self) break;
+      if (prev.primary !== self) {
+        if (change.kind === 'claim') members = without(held, change.ids ?? [], self);
+        break;
+      }
+      if (change.kind === 'claim' && change.ids?.length) throw invalid('this node is the primary already');
       // Already the primary: all that can be left is moving the network.
       if (isMoved(prev)) return checkOwn(prev, signer);
       if (membersOverLimit(prev) > 0) return null;

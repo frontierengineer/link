@@ -182,10 +182,10 @@ export type ReturnArrival =
   | { outcome: 'not-believed' }
   /**
    * It settles the questions, and is the anchor and the roster now. `remove`: members revoked or
-   * resigned in the wait that it lists; the next roster is signed without them at once. `unsigned`:
-   * those it lists while it names another primary, which this node therefore does not sign.
+   * resigned in the wait that it lists. The next roster is without them, and signed at once: if
+   * there are any, or, by a node about to claim, whose claim it is, if it names another primary.
    */
-  | { outcome: 'settles'; roster: QuantumRoster; remove: string[]; unsigned: string[] }
+  | { outcome: 'settles'; roster: QuantumRoster; remove: string[] }
   /** It is the anchor from now on, and that alone. With no question left open, settleReturn signs. */
   | { outcome: 'new-anchor'; waiting: Return }
   /** This node is the primary no more. It signs nothing, and hands these to its application. */
@@ -198,14 +198,15 @@ export function arrivesDuringReturn(r: Return, candidate: unknown): ReturnArriva
     candidate.networkKeyPq === r.anchor.networkKeyPq &&
     candidate.version > r.anchor.version;
   if (!believed) return { outcome: 'not-believed' };
-  const named = candidate.primary === r.self;
   // A node about to claim (section 3.1) goes on under another primary, as long as it is a member.
-  if (!named && (r.anchor.primary === r.self || !listed(candidate, r.self))) {
+  if (candidate.primary !== r.self && (r.anchor.primary === r.self || !listed(candidate, r.self))) {
     return { outcome: 'primary-no-more', roster: candidate, open: openQuestions(r), gone: r.answers.gone };
   }
-  if (candidate.version > r.stored.version || countsAsForged(r.stored.version, r.anchor.version)) {
-    const still = r.answers.gone.filter((id) => listed(candidate, id));
-    return { outcome: 'settles', roster: candidate, remove: named ? still : [], unsigned: named ? [] : still };
+  // One of exactly the stored version, forged or not, leaves nothing to ask, but the next roster is
+  // signed above that number at once: it is the anchor, and settleReturn signs.
+  const { version } = r.stored;
+  if (candidate.version > version || (candidate.version < version && countsAsForged(version, r.anchor.version))) {
+    return { outcome: 'settles', roster: candidate, remove: r.answers.gone.filter((id) => listed(candidate, id)) };
   }
   return { outcome: 'new-anchor', waiting: compare(candidate, r.stored, r.self, r.answers) };
 }

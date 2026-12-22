@@ -370,7 +370,7 @@ const (
 type rosterChange struct {
 	kind   changeKind
 	member RosterMember      // changeAdd
-	ids    []string          // changeRemove
+	ids    []string          // changeRemove; changeClaim: revoked or resigned while it waited (13.6)
 	record map[string]string // changeRecord: pq digest by id
 }
 
@@ -384,6 +384,20 @@ func newEntry(m RosterMember) (RosterMember, error) {
 		return m, invalidError(err.Error())
 	}
 	return plainEntry(m).withPq(m.pq()), nil
+}
+
+// leaveOut takes members out of a roster that self is to sign.
+func (r *Roster) leaveOut(ids []string, self string) error {
+	for _, id := range ids {
+		if id == self {
+			return invalidError("the primary does not remove itself")
+		}
+		if r.member(id) == nil {
+			return invalidError(id + " is not a member")
+		}
+	}
+	r.Members = slices.DeleteFunc(r.Members, func(m RosterMember) bool { return slices.Contains(ids, m.ID) })
+	return nil
 }
 
 // quantumNext is the roster a primary signs after prev, or nil when the change leaves nothing to
@@ -419,15 +433,9 @@ func quantumNext(prev *Roster, c rosterChange, s *quantumSigner, now, above int6
 		if len(c.ids) == 0 {
 			return nil, nil
 		}
-		for _, id := range c.ids {
-			if id == self {
-				return nil, invalidError("the primary does not remove itself")
-			}
-			if prev.member(id) == nil {
-				return nil, invalidError(id + " is not a member")
-			}
+		if err := next.leaveOut(c.ids, self); err != nil {
+			return nil, err
 		}
-		next.Members = slices.DeleteFunc(next.Members, func(m RosterMember) bool { return slices.Contains(c.ids, m.ID) })
 	case changeRecord:
 		if !prev.moved() {
 			return nil, invalidError("nobody is recorded in a network that has not moved")
@@ -458,7 +466,13 @@ func quantumNext(prev *Roster, c rosterChange, s *quantumSigner, now, above int6
 			return nil, invalidError("this node is not a member")
 		}
 		if prev.Primary != self {
+			if err := next.leaveOut(c.ids, self); err != nil {
+				return nil, err
+			}
 			break
+		}
+		if len(c.ids) > 0 {
+			return nil, invalidError("this node is the primary already")
 		}
 		// Already the primary: all that can be left is moving the network.
 		if prev.moved() {

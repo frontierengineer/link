@@ -53,8 +53,8 @@ export function formatLongCode(code: string): string {
 
 const V2: ParamsForm = { version: '2', codeLength: LONG_CODE_LENGTH, quiet: true };
 const LINK_PREFIX = 'frontier://pair?';
-/** A web address that is a host alone, its port included. */
-const HOST = /^https:\/\/[A-Za-z0-9.:[\]-]+/i;
+/** A web address that is a host alone, with its port if it has one: checked as text, by no URL parser. */
+const HOST = /^https:\/\/(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?/i;
 
 export function buildQuantumParams(p: PairingParts): string {
   if (!isRelayUrl(p.relay)) throw new InvalidError('pairing parameters: relay must be a ws:// or wss:// URL');

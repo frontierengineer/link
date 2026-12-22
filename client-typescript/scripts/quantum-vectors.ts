@@ -432,6 +432,11 @@ export function buildQuantum() {
   change('the primary claimed by a recorded member', 'moved, one unrecorded', { kind: 'claim' }, { by: 'second', expect: 'roster' });
   change('the primary claimed by an unrecorded member', 'just moved', { kind: 'claim' }, { by: 'second', expect: 'roster' });
   change('the primary claimed in an unmoved network', 'unmoved', { kind: 'claim' }, { by: 'second', expect: 'roster' });
+  change('a claim that leaves out a member revoked while it waited', 'moved, one unrecorded', { kind: 'claim', ids: [id('third')] }, { by: 'second', expect: 'roster' });
+  change('a claim that leaves out the primary before it', 'just moved', { kind: 'claim', ids: [id('primary')] }, { by: 'second', expect: 'roster' });
+  change('a claim that leaves out one who is no member', 'just moved', { kind: 'claim', ids: [id('fifth')] }, { by: 'second', expect: 'invalid' });
+  change('a claim that leaves out the node that claims', 'just moved', { kind: 'claim', ids: [id('second')] }, { by: 'second', expect: 'invalid' });
+  change('a claim by the primary itself, which removes nobody so', 'just moved', { kind: 'claim', ids: [id('third')] }, { expect: 'invalid' });
   change('fields the protocol does not define, of a moved roster, are kept', 'moved, with fields the protocol does not define', { kind: 'remove', ids: [id('second')] }, { expect: 'roster' });
   add('unmoved, with fields the protocol does not define', unmoved([plain(ids.primary), { ...plain(ids.second), kind: 'label' } as QuantumMember, plain(ids.third)], { note: 'by a classical key' } as Partial<Roster>));
   change('moving one with fields the protocol does not define, which are left out', 'unmoved, with fields the protocol does not define', { kind: 'move' }, { expect: 'roster' });
@@ -587,8 +592,8 @@ export function buildQuantum() {
         if (a.outcome === 'new-anchor') return { ...did, ...report((r = a.waiting)) };
         r = null;
         if (a.outcome === 'primary-no-more') return { ...did, open: a.open.map(key), gone: a.gone };
-        const after = a.remove.length === 0 ? null : nextRoster(a.roster, { kind: 'remove', ids: a.remove }, signers[by], at_);
-        return { ...did, remove: a.remove, unsigned: a.unsigned, ...(after ? signedAs(`after it arrived: ${name}`, after) : { roster: null }) };
+        const after = nextRoster(a.roster, { kind: a.roster.primary === id(by) ? 'remove' : 'claim', ids: a.remove }, signers[by], at_);
+        return { ...did, remove: a.remove, ...(after ? signedAs(`after it arrived: ${name}`, after) : { roster: null }) };
       }
       if ('restart' in step) r = beginReturn(r.anchor, stored, id(by), r.answers).waiting!;
       else if ('leave' in step) r = leaveDuringReturn(r, step.leave);
@@ -656,7 +661,28 @@ export function buildQuantum() {
   const elsewhere23 = add('arriving: the same other primary', moved(three, { version: 23, primary: id('third') }));
   const elsewhere27 = add('arriving: the same other primary, newer than both', moved(three, { version: 27, primary: id('third') }));
   ret('a node about to claim: the anchor replaced under the same other primary', elsewhere, changed, [{ leave: id('second') }, { arrives: elsewhere23 }, { answer: added, yes: false }, { answer: 'relay', yes: false }]);
-  ret('a node about to claim: settled by a roster that names another, and signs no revocation', elsewhere, changed, [{ leave: id('second') }, { arrives: elsewhere27 }]);
+  // The node about to claim is the second member, and the anchor names the third.
+  const claiming = { by: 'second' } as const;
+  const without = (version: number) => moved([three[0]!, three[2]!], { version, primary: id('third') });
+  ret('a node about to claim: settled by a roster that names another, and claims without the revoked', elsewhere, changed, [{ leave: id('primary') }, { arrives: elsewhere27 }], claiming);
+  ret('a node about to claim: settled by a roster that names another, and claims at once with nobody revoked', elsewhere, changed, [{ answer: added, yes: true }, { arrives: elsewhere27 }], claiming);
+  ret('a node about to claim: its claim after a new anchor is without the revoked', elsewhere, changed, [{ leave: id('primary') }, { arrives: elsewhere23 }, { answer: added, yes: false }, { answer: 'relay', yes: false }], claiming);
+  ret('a node about to claim: settled by a roster that names it', elsewhere, changed, [{ leave: id('third') }, { arrives: otherPrimary }], claiming);
+  ret('a node about to claim: a new anchor names it, and it claims no more', elsewhere, changed, [{ leave: id('third') }, { arrives: otherPrimary23 }, { arrives: elsewhere27 }], claiming);
+  ret('a node about to claim: a roster newer than both does not list it', elsewhere, changed, [{ leave: id('third') }, { arrives: add('arriving: without the second member, newer than both', without(27)) }], claiming);
+
+  // One of exactly the stored version.
+  const v26Second = add('arriving: as new as the stored one, names another primary', moved(three, { version: 26, primary: id('second') }));
+  const v26Third = add('arriving: as new as the stored one, names a third primary', moved(three, { version: 26, primary: id('third') }));
+  ret('as new as the stored one, and names another primary: ended', anchor, changed, [{ leave: id('third') }, { arrives: v26Second }]);
+  ret('as new as the stored one, to a node about to claim: claims at once, above both, without the revoked', elsewhere, changed, [{ leave: id('primary') }, { arrives: v26Third }], claiming);
+  ret('as new as the stored one, and does not list a node about to claim: ended', elsewhere, changed, [{ leave: id('third') }, { arrives: add('arriving: as new as the stored one, without the second member', without(26)) }], claiming);
+  const far = farAhead.version;
+  const vFar = add('arriving: as new as a stored one that counts as forged', moved(three, { version: far }));
+  ret('as new as a stored one that counts as forged: signed at once, above both', anchor, farAhead, [{ arrives: vFar }]);
+  ret('as new as a stored one that counts as forged: signed at once without the revoked', anchor, farAhead, [{ leave: id('third') }, { arrives: vFar }]);
+  ret('as new as a stored one that counts as forged, and names another primary: ended', anchor, farAhead, [{ leave: id('third') }, { arrives: add('arriving: as new as a forged one, names another primary', moved(three, { version: far, primary: id('second') })) }]);
+  ret('as new as a stored one that counts as forged, to a node about to claim: claims at once, above both', elsewhere, farAhead, [{ leave: id('primary') }, { arrives: add('arriving: as new as a forged one, names a third primary', moved(three, { version: far, primary: id('third') })) }], claiming);
   ret('a node about to claim: removed by a roster that arrives', elsewhere, changed, [{ leave: id('second') }, { arrives: add('arriving: without this node', moved([three[1]!, three[2]!], { version: 23, primary: id('third') })) }]);
 
   // Room (13.6): a network of 290, full.
@@ -674,6 +700,14 @@ export function buildQuantum() {
   ret('an addition that fits only because a member was revoked', m290, oneMore, [{ answer: added, yes: true, error: 'roster-full' }, { leave: crowdMembers[6]!.id }, { answer: added, yes: true }]);
   ret('an addition that fits only because a member resigned', m290, oneMore, [{ answer: added, yes: true, error: 'roster-full' }, { resign: crowdMembers[6]!.id, message: crowdResign }, { restart: true }, { answer: added, yes: true }]);
   ret('an addition for which a newer anchor leaves no room is open again', m289, crowd('an old build: 289 and one more, another relay', 289, 40, false, { extra: fourth, version: 3 }), [{ answer: added, yes: true }, { arrives: c290v2 }, { answer: `removed ${crowdMembers[288]!.id}`, yes: true }, { answer: added, yes: true }]);
+
+  // A relay URL that fits beside the anchor, and beside a newer one does not, even without the addition.
+  const m288 = crowd('288, moved', 288, 33, true) as QuantumRoster;
+  const sameLong = crowd('an old build: the same 289, another relay of 214 bytes', 289, 214, false, { version: 3 });
+  const oneAndLong = crowd('an old build: 288 and one more, another relay of 214 bytes', 288, 214, false, { extra: fourth, version: 3 });
+  const [joined288, joined289] = [288, 289].map((n) => `removed ${crowdMembers[n - 1]!.id}`) as [string, string];
+  ret('a longer relay URL for which a newer anchor leaves no room is asked again', m289, sameLong, [{ answer: 'relay', yes: true }, { arrives: c290v2 }, { answer: 'relay', yes: true, error: 'roster-full' }, { answer: joined289, yes: true }, { answer: 'relay', yes: true }]);
+  ret('an addition and a longer relay URL that does not fit without it are both asked again', m288, oneAndLong, [{ answer: added, yes: true }, { answer: 'relay', yes: true }, { arrives: c290v2 }, { answer: 'relay', yes: false }, { answer: joined288, yes: true }, { answer: added, yes: true }, { answer: joined289, yes: false }]);
 
   for (const [name, r] of Object.entries(named)) {
     if (rosterProblem(r) !== null) throw new Error(`vector: ${name} is not valid by section 3: ${rosterProblem(r)}`);

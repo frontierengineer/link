@@ -59,8 +59,9 @@ const linkPrefix = "frontier://pair?"
 
 var (
 	paramsV2 = paramsForm{version: "2", codeLength: longCodeLength, quiet: true}
-	// webHost is a web address that is a host alone, its port included.
-	webHost  = regexp.MustCompile(`^(?i:https)://[A-Za-z0-9.:[\]-]+`)
+	// webHost is a web address that is a host alone, with its port if it has one: checked as text,
+	// by no URL parser.
+	webHost  = regexp.MustCompile(`^(?i)https://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?`)
 	webStart = regexp.MustCompile(`^(?i:https:)`)
 )
 

@@ -325,11 +325,11 @@ type quantumVectors struct {
 			Sessions                                        map[string]bool
 			Start                                           returnState
 			Steps                                           []struct {
-				Answer, Leave, Error   string
-				Resign, Message        string
-				Yes, Restart           bool
-				Arrives, Outcome       string
-				Remove, Unsigned, Gone []string
+				Answer, Leave, Error string
+				Resign, Message      string
+				Yes, Restart         bool
+				Arrives, Outcome     string
+				Remove, Gone         []string
 				returnState
 			}
 		}
@@ -822,7 +822,7 @@ func TestQuantumReturn(t *testing.T) {
 				switch {
 				case step.Arrives != "":
 					a, err := w.arrives(rosters[step.Arrives])
-					if err != nil || string(a.outcome) != step.Outcome || !slices.Equal(a.remove, step.Remove) || !slices.Equal(a.unsigned, step.Unsigned) {
+					if err != nil || string(a.outcome) != step.Outcome || !slices.Equal(a.remove, step.Remove) {
 						t.Fatalf("%s: %+v, %v", what, a, err)
 					}
 					switch a.outcome {
@@ -832,11 +832,13 @@ func TestQuantumReturn(t *testing.T) {
 						}
 						continue
 					case arrivalSettles:
-						var next *Roster
-						if len(a.remove) > 0 {
-							if next, err = quantumNext(rosters[step.Arrives], rosterChange{kind: changeRemove, ids: a.remove}, s, c.Now, 0); err != nil {
-								t.Fatal(err)
-							}
+						kind := changeRemove
+						if rosters[step.Arrives].Primary != s.identity.ID() {
+							kind = changeClaim
+						}
+						next, err := quantumNext(rosters[step.Arrives], rosterChange{kind: kind, ids: a.remove}, s, c.Now, 0)
+						if err != nil {
+							t.Fatal(err)
 						}
 						sameAs(t, next, step.returnState, what)
 						continue

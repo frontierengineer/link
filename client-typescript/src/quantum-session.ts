@@ -76,8 +76,9 @@ export interface Opened {
 }
 
 /**
- * The initiator's failures, by the step of 13.4 that found them: 1 the length and suite, 2 the
- * index, 3 the key against the entry's `pq`, 4 `sig2`, 5 the secret and `noise2`, 6 the roster.
+ * The initiator's failures, by the step of 13.4 that found them: 1 the length, the suite and an
+ * index of 0, 2 the handshake it is for (its sender and this side's index), 3 the key against the
+ * entry's `pq`, 4 `sig2`, 5 the secret and `noise2`, 6 the roster.
  */
 export type RespOutcome = ({ accepted: true } & Opened) | { accepted: false; step: 1 | 2 | 3 | 4 | 5 | 6 };
 
@@ -123,17 +124,18 @@ export class QuantumInitiator {
   }
 
   /**
-   * A handshake-resp from the peer, judged by the roster held now. Any failure ends the handshake,
-   * but for step 2: a body that names another handshake says nothing about this one.
+   * A handshake-resp that the relay says is `from` that id, judged by the roster held now. One that
+   * is malformed or for another handshake (steps 1 and 2) is ignored: it does not show that it is
+   * about this one, which goes on and keeps its timeout. Any later failure ends the handshake.
    */
-  onResp(body: Uint8Array, roster: Roster): RespOutcome {
+  onResp(from: string, body: Uint8Array, roster: Roster): RespOutcome {
     const kem = this.kem;
-    if (!kem) return { accepted: false, step: 2 };
-    const fail = (step: 1 | 3 | 4 | 5 | 6): RespOutcome => {
+    if (!kem || from !== this.o.peer) return { accepted: false, step: 2 };
+    const fail = (step: 3 | 4 | 5 | 6): RespOutcome => {
       this.end();
       return { accepted: false, step };
     };
-    if (body.length !== RESP_BYTES || body[8] !== SUITE || readU32be(body, 0) === 0) return fail(1);
+    if (body.length !== RESP_BYTES || body[8] !== SUITE || readU32be(body, 0) === 0) return { accepted: false, step: 1 };
     if (readU32be(body, 4) !== this.o.index) return { accepted: false, step: 2 };
     let at = 9;
     const take = (n: number) => body.slice(at, (at += n));

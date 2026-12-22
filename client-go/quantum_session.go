@@ -80,8 +80,8 @@ type opened struct {
 
 // The initiator's failures, by the step of 13.4 that found them.
 const (
-	respMalformed    = 1 // the length and suite
-	respOtherIndex   = 2 // the index
+	respMalformed    = 1 // the length, the suite, an index of 0
+	respOther        = 2 // for another handshake, by its sender or by this side's index
 	respWrongKey     = 3 // the key against the entry's pq
 	respBadSignature = 4 // sig2
 	respNotOpened    = 5 // the secret and noise2
@@ -137,22 +137,23 @@ func beginQuantum(id *quantumIdentity, roster *Roster, peer string, index uint32
 	return &quantumInitiator{body: body, peer: peer, index: index, static: member.X25519, hs: hs, m1: m1, kem: kem}, nil
 }
 
-// onResp takes a handshake-resp from the peer, judged by the roster held now: the session, or the
-// step that stopped it. Any failure ends the handshake, but for respOtherIndex: a body that names
-// another handshake says nothing about this one.
-func (h *quantumInitiator) onResp(body []byte, roster *Roster) (*opened, int) {
-	if h.kem == nil {
-		return nil, respOtherIndex
+// onResp takes a handshake-resp that the relay says is from that id, judged by the roster held now:
+// the session, or the step that stopped it. One that is malformed or for another handshake
+// (respMalformed, respOther) is ignored: it does not show that it is about this one, which goes on
+// and keeps its timeout. Any later failure ends the handshake.
+func (h *quantumInitiator) onResp(from string, body []byte, roster *Roster) (*opened, int) {
+	if h.kem == nil || from != h.peer {
+		return nil, respOther
 	}
 	fail := func(step int) (*opened, int) {
 		h.end()
 		return nil, step
 	}
 	if len(body) != quantumRespBytes || body[8] != quantumSuite || binary.BigEndian.Uint32(body) == 0 {
-		return fail(respMalformed)
+		return nil, respMalformed
 	}
 	if binary.BigEndian.Uint32(body[4:]) != h.index {
-		return nil, respOtherIndex
+		return nil, respOther
 	}
 	rest := slices.Clone(body[9:])
 	ct, rest := rest[:kemCiphertextBytes], rest[kemCiphertextBytes:]

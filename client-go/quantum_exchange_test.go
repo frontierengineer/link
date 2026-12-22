@@ -64,9 +64,9 @@ type exchangeVectors struct {
 				Failed, Hint                  bool
 			}
 			Resps []struct {
-				Name, Roster    string
-				Handshake, Step int
-				Edit            vectorEdit
+				Name, Roster, From string
+				Handshake, Step    int
+				Edit               vectorEdit
 			}
 			Versions []struct {
 				Bits    string
@@ -244,7 +244,7 @@ func TestQuantumHandshakes(t *testing.T) {
 			if len(got.body) != 6414 {
 				t.Errorf("a resp of %d bytes", len(got.body))
 			}
-			o, step := i.onResp(got.body, rosters[hs.InitiatorRoster])
+			o, step := i.onResp(res.ID(), got.body, rosters[hs.InitiatorRoster])
 			if o == nil {
 				t.Fatalf("the initiator refuses at %d", step)
 			}
@@ -324,22 +324,22 @@ func TestQuantumInitOutcomes(t *testing.T) {
 func TestQuantumRespOutcomes(t *testing.T) {
 	v, rosters := loadExchanges(t)
 	s := v.Quantum.Sessions
-	if len(s.Resps) < 17 {
+	if len(s.Resps) < 22 {
 		t.Fatal("cases missing")
 	}
 	for _, c := range s.Resps {
 		hs := s.Handshakes[c.Handshake]
 		i := v.begin(t, rosters, hs)
-		if o, step := i.onResp(c.Edit.apply(t, hs.Resp), rosters[c.Roster]); step != c.Step || (o != nil) != (c.Step == 0) {
+		if o, step := i.onResp(c.From, c.Edit.apply(t, hs.Resp), rosters[c.Roster]); step != c.Step || (o != nil) != (c.Step == 0) {
 			t.Errorf("%s: step %d", c.Name, step)
 		}
-		if o, _ := i.onResp(hx(t, hs.Resp), rosters[c.Roster]); (o != nil) != (c.Step == respOtherIndex) {
+		if o, _ := i.onResp(i.peer, hx(t, hs.Resp), rosters[c.Roster]); (o != nil) != (c.Step == respMalformed || c.Step == respOther) {
 			t.Errorf("%s: then the genuine one: %v", c.Name, o != nil)
 		}
 	}
 	ended := v.begin(t, rosters, s.Handshakes[0])
 	ended.end()
-	if o, _ := ended.onResp(hx(t, s.Handshakes[0].Resp), rosters["moved, all recorded"]); o != nil {
+	if o, _ := ended.onResp(ended.peer, hx(t, s.Handshakes[0].Resp), rosters["moved, all recorded"]); o != nil {
 		t.Error("a resp taken after the end")
 	}
 }
@@ -366,10 +366,10 @@ func TestQuantumHandshakeFresh(t *testing.T) {
 	if err != nil || got.session == nil {
 		t.Fatalf("%+v, %v", got, err)
 	}
-	if o, _ := again.onResp(got.body, roster); o != nil {
+	if o, _ := again.onResp(b.ID(), got.body, roster); o != nil {
 		t.Error("a resp made for another init taken")
 	}
-	o, step := i.onResp(got.body, roster)
+	o, step := i.onResp(b.ID(), got.body, roster)
 	if o == nil {
 		t.Fatalf("refused at %d", step)
 	}

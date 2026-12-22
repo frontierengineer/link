@@ -93,7 +93,7 @@ test('group 7: whole handshakes', () => {
     assert.ok(r.accepted, hs.name);
     assert.equal(toHex(r.body), hs.resp, hs.name);
     assert.equal(r.body.length, 6414);
-    const o = i.onResp(r.body, at(hs.initiatorRoster));
+    const o = i.onResp(who(hs.responder).identity.id, r.body, at(hs.initiatorRoster));
     assert.ok(o.accepted, hs.name);
     const ek = fromHex(hs.ek);
     assert.equal(toHex(quantumSessionPrologue({ network: at(hs.responderRoster).network, initiator: who(hs.initiator).identity.id, responder: who(hs.responder).identity.id, index: hs.index, ek })), hs.prologue);
@@ -135,17 +135,17 @@ test('group 7: what a responder makes of an init', () => {
 });
 
 test('group 7: what an initiator makes of a resp', () => {
-  assert.ok(s.resps.length >= 17);
+  assert.ok(s.resps.length >= 22);
   for (const c of s.resps) {
     const hs = s.handshakes[c.handshake];
     const i = beginOf(hs);
-    const got = i.onResp(edited(fromHex(hs.resp), c.edit), at(c.roster));
+    const got = i.onResp(c.from, edited(fromHex(hs.resp), c.edit), at(c.roster));
     assert.equal(got.accepted ? 0 : got.step, c.step, c.name);
-    assert.equal(i.onResp(fromHex(hs.resp), at(c.roster)).accepted, c.step === 2, `${c.name}: then the genuine one`);
+    assert.equal(i.onResp(who(hs.responder).identity.id, fromHex(hs.resp), at(c.roster)).accepted, c.step === 1 || c.step === 2, `${c.name}: then the genuine one`);
   }
   const ended = beginOf(s.handshakes[0]);
   ended.end();
-  assert.equal(ended.onResp(fromHex(s.handshakes[0].resp), at('moved, all recorded')).accepted, false);
+  assert.equal(ended.onResp(who('primary').identity.id, fromHex(s.handshakes[0].resp), at('moved, all recorded')).accepted, false);
 });
 
 test('group 7: a version and the bit beside it', () => {
@@ -162,8 +162,8 @@ test('a handshake on fresh randomness: no two alike, and messages both ways', ()
   assert.notDeepEqual(i.body.slice(5, 1189), again.body.slice(5, 1189));
   const r = answerInit(i.body, { identity: b, roster, from: a.identity.id, admit: () => true, stampFloor: 0n, stampCeiling: 9n, newIndex: () => 6 });
   assert.ok(r.accepted);
-  assert.equal(again.onResp(r.body, roster).accepted, false, 'made for another init');
-  const o = i.onResp(r.body, roster);
+  assert.equal(again.onResp(b.identity.id, r.body, roster).accepted, false, 'made for another init');
+  const o = i.onResp(b.identity.id, r.body, roster);
   assert.ok(o.accepted);
   for (const [from, to] of [[o.transport.send, r.transport.recv], [r.transport.send, o.transport.recv]] as const) {
     for (const text of ['one', 'two']) assert.deepEqual(to.decryptWithAd(NONE, from.encryptWithAd(NONE, utf8(text))), utf8(text));

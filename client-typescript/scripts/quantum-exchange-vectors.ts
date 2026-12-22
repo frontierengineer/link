@@ -142,7 +142,7 @@ export function buildExchanges(named: Record<string, Roster>): object {
       const i = begin(ids[initiator], id('primary'), initiatorRoster);
       const r = answer(i.body, usual(id(initiator), responderRoster));
       if (!r.accepted) throw new Error(`vector: ${name}: refused at ${r.step}`);
-      const o = i.onResp(r.body, roster(initiatorRoster));
+      const o = i.onResp(id('primary'), r.body, roster(initiatorRoster));
       if (!o.accepted) throw new Error(`vector: ${name}: the initiator refused at ${o.step}`);
       const prologue = quantumSessionPrologue({ network: roster(recorded).network, initiator: id(initiator), responder: id('primary'), index, ek });
       const m1 = concat(prologue, i.body.slice(5 + KEM_PUBLIC_BYTES, 5 + KEM_PUBLIC_BYTES + 112));
@@ -254,21 +254,23 @@ export function buildExchanges(named: Record<string, Roster>): object {
 
     // Resps, all to the second member, that began the first handshake, but where one says the other.
     const resps: object[] = [];
-    const resp = (name: string, e: Edit, step: number, over: { handshake?: number; roster?: string } = {}) => {
+    const resp = (name: string, e: Edit, step: number, over: { handshake?: number; roster?: string; from?: string } = {}) => {
       const hs = handshakes[over.handshake ?? 0]!;
       const i = begin(ids[hs.initiator], id('primary'), hs.initiatorRoster);
       const held = over.roster ?? hs.initiatorRoster;
-      const got = i.onResp(edited(fromHex(hs.resp), e), roster(held));
+      const from = over.from ?? id('primary');
+      const got = i.onResp(from, edited(fromHex(hs.resp), e), roster(held));
       expect(`resp: ${name}`, got.accepted ? 0 : got.step, step);
-      // Only a resp to another handshake leaves this one going.
-      const after = i.onResp(fromHex(hs.resp), roster(held));
-      expect(`resp: ${name}: then the genuine one`, after.accepted, step === 2);
-      resps.push({ name, handshake: over.handshake ?? 0, edit: e, roster: held, step });
+      // A malformed one, or one for another handshake, leaves this one going.
+      const after = i.onResp(id('primary'), fromHex(hs.resp), roster(held));
+      expect(`resp: ${name}: then the genuine one`, after.accepted, step === 1 || step === 2);
+      resps.push({ name, handshake: over.handshake ?? 0, from, edit: e, roster: held, step });
     };
     const rat = { ct: 9, noise2: 1097, key: 1153, sig: 3105 };
     resp('genuine', {}, 0);
     resp("the responder's index changed", { flip: 3 }, 4);
     resp("the initiator's index changed", { flip: 7 }, 2);
+    resp("the responder's index 0", { body: `00000000${handshakes[0]!.resp.slice(8)}` }, 1);
     resp('another suite', { at: 8, byte: 1 }, 1);
     resp('ct changed', { flip: rat.ct + 100 }, 4);
     resp("noise2's ephemeral changed", { flip: rat.noise2 }, 4);
@@ -279,6 +281,10 @@ export function buildExchanges(named: Record<string, Roster>): object {
     resp('a byte short', { length: 6413 }, 1);
     resp('a byte long', { length: 6415 }, 1);
     resp('an old resp', { length: 64 }, 1);
+    resp('empty', { length: 0 }, 1);
+    resp("the genuine body under another member's id", {}, 2, { from: id('third') });
+    resp('the genuine body under an id off the roster', {}, 2, { from: id('fourth') });
+    resp("a changed body with this side's index, under another member's id", { flip: rat.sig + 7 }, 2, { from: id('third') });
     const answered = (src: QuantumSource, identity = ids.primary): Edit => {
       const r = answer(genuine, usual(id('second')), src, identity);
       if (!r.accepted) throw new Error('vector: the init was refused');
@@ -289,11 +295,11 @@ export function buildExchanges(named: Record<string, Roster>): object {
     resp('made with another secret than ct holds, and signed', answered({ ...source, encapsulate: () => ({ ct: ct.slice(), secret: new Uint8Array(32) }) }), 5);
     resp('the responder has left the roster meanwhile', {}, 6, { roster: 'stored: without the primary' });
 
-    const versions = ['000000000000000d', '800000000000000d', '801fffffffffffff', '8020000000000000', 'ffffffffffffffff'].map((bits) => ({ bits, ...readVersionField(BigInt(`0x${bits}`)) }));
-    expect('version fields', versions.map((v) => [v.version, v.moved]), [[13, false], [13, true], [2 ** 53 - 1, true], [2 ** 53 - 1, true], [2 ** 53 - 1, true]]);
+    const versions = ['000000000000000d', '800000000000000d', '801fffffffffffff', '8020000000000000', '0020000000000001', '7fffffffffffffff', 'ffffffffffffffff'].map((bits) => ({ bits, ...readVersionField(BigInt(`0x${bits}`)) }));
+    expect('version fields', versions.map((v) => [v.version, v.moved]), [[13, false], [13, true], [2 ** 53 - 1, true], [2 ** 53 - 1, true], [2 ** 53 - 1, false], [2 ** 53 - 1, false], [2 ** 53 - 1, true]]);
     return {
       about:
-        'Group 7. Rosters by name, from rosters.named. inputs are the random values of every handshake: kemSeed is d || z. inits are the first init, changed as edit says (flip: the lowest bit of the byte at that offset; at and byte: that byte set; length: cut off, or filled up with zeros; body: all of it), arriving at responder in the name of from: accepted, or the step of 13.4 that stops it, the reason of the refused that answers it (0: dropped unanswered), whether it is charged to the failure budget (failed) and whether it is a hint. budget false: step 2 lets nothing through. stamp is what is stored; where there is none nothing is. resps are the resp of handshake, changed likewise, arriving at its initiator, judged by roster: step 0 accepted, else 1 the length and suite, 2 the index, 3 the key against pq, 4 sig2, 5 the secret and noise2, 6 the roster. After step 2 the genuine resp is still taken, after any other it is not. versions: the 64 bits of a payload that carry a version, and what is read.',
+        'Group 7. Rosters by name, from rosters.named. inputs are the random values of every handshake: kemSeed is d || z. inits are the first init, changed as edit says (flip: the lowest bit of the byte at that offset; at and byte: that byte set; length: cut off, or filled up with zeros; body: all of it), arriving at responder in the name of from: accepted, or the step of 13.4 that stops it, the reason of the refused that answers it (0: dropped unanswered), whether it is charged to the failure budget (failed) and whether it is a hint. budget false: step 2 lets nothing through. stamp is what is stored; where there is none nothing is. resps are the resp of handshake, changed likewise, arriving at its initiator in the name of from, judged by roster: step 0 accepted, else 1 the length, the suite and an index of 0, 2 another handshake, by its sender or its index, 3 the key against pq, 4 sig2, 5 the secret and noise2, 6 the roster. After steps 1 and 2 the genuine resp is still taken, after any other it is not. versions: the 64 bits of a payload that carry a version, and what is read.',
       seeds,
       inputs,
       handshakes,
@@ -760,8 +766,11 @@ export function buildExchanges(named: Record<string, Roster>): object {
         ['primary', 'a piece without flags', [[-1, 0]], null],
         ['primary', 'another flag bit', [[2, 10]], null],
         ['primary', 'eight pieces', many(8, 100), 800],
+        ['primary', 'an eighth piece that says more follow', many(8, 100, 1), null],
         ['primary', 'nine pieces', many(9, 100), null],
         ['primary', '4096 bytes', [[1, 1005], [1, 1005], [1, 1005], [1, 1005], [0, 76]], 4096],
+        ['primary', '4096 bytes, and more to follow', [[1, 1005], [1, 1005], [1, 1005], [1, 1005], [1, 76]], null],
+        ['primary', '4095 bytes, and one more', [[1, 1005], [1, 1005], [1, 1005], [1, 1005], [1, 75], [0, 1]], 4096],
         ['primary', '4097 bytes', [[1, 1005], [1, 1005], [1, 1005], [1, 1005], [0, 77]], null],
         ['newcomer', '66000 bytes in one piece', [[0, 66000]], 66000],
         ['newcomer', '66001 bytes', [[0, 66001]], null],
@@ -796,6 +805,9 @@ export function buildExchanges(named: Record<string, Roster>): object {
         ['the code as displayed, in lower case', params.replace(code, 'abcde-oi234-fghjk-56789-mnpqr'), true],
         ['in another order, with an unknown name', `x=1&${params.split('&').reverse().join('&')}`, true],
         ['an https address with a capital scheme', `HTTPS://link.example/#${params}`, true],
+        ['an https address with a port', `${address}/#${params}`, true],
+        ['an https address of an IPv6 host and a port', `https://[2001:db8::1]:8443/#${params}`, true],
+        ['an https address with a low line in its host', `https://link_1.example/#${params}`, true],
         ['v=1', params.replace('v=2', 'v=1'), false],
         ['v=1 with a code of 8', params.replace('v=2', 'v=1').replace(code, 'ABCD0123'), false],
         ['no v', params.replace('v=2&', ''), false],
@@ -811,6 +823,21 @@ export function buildExchanges(named: Record<string, Roster>): object {
         ['an https address with the parameters in its path', `${address}/${params}`, false],
         ['an https address with a query and the parameters in its fragment', `${address}/?a=1#${params}`, false],
         ['an https address with a name before its host', `https://a@link.example/#${params}`, false],
+        ['an https address with a name and a password before its host', `https://a:b@link.example/#${params}`, false],
+        ['an https address with an @ after its port', `${address}@other.example/#${params}`, false],
+        ['an https address with a path and the parameters in its fragment', `${address}/pair#${params}`, false],
+        ['an https address with a path that ends in /', `${address}/pair/#${params}`, false],
+        ['an https address with a query and no path', `${address}?a=1/#${params}`, false],
+        ['an https address without the / before its fragment', `${address}#${params}`, false],
+        ['an https address with a fragment before the /#', `${address}#/#${params}`, false],
+        ['an https address with two /', `${address}//#${params}`, false],
+        ['an https address with a reversed / before its host ends', `https://link.example\\other.example/#${params}`, false],
+        ['an https address with an empty port', `https://link.example:/#${params}`, false],
+        ['an https address with a port that is no number', `https://link.example:84a/#${params}`, false],
+        ['an https address with two ports', `${address}:1/#${params}`, false],
+        ['an https address without a host', `https:///#${params}`, false],
+        ['an https address of a port alone', `https://:8443/#${params}`, false],
+        ['an https address with a space before its host', `https:// link.example/#${params}`, false],
         ['an http address', `http://link.example/#${params}`, false],
         ['an https address without parameters', `${address}/`, false],
         ['another scheme', `other://pair?${params}`, false],
@@ -823,7 +850,8 @@ export function buildExchanges(named: Record<string, Roster>): object {
       if (ok) expect(`scanned: ${name}`, canonicalize(read), canonicalize({ network, code, codeId, relay }));
       return { name, text, ok };
     });
-    for (const bad of ['http://link.example', 'https://link.example/pair', 'https://link.example/?a', 'https://a@link.example', '']) {
+    const badAddresses = ['http://link.example', 'https://link.example/pair', 'https://link.example/?a', 'https://link.example?a', 'https://a@link.example', 'https://link.example:', 'https://link.example/#', 'https://', ''];
+    for (const bad of badAddresses) {
       expect(`address ${bad}`, codeOf(() => buildQuantumAddress(bad, { network, code, relay })), 'invalid');
     }
 
@@ -842,7 +870,7 @@ export function buildExchanges(named: Record<string, Roster>): object {
       reading,
       built,
       reads,
-      badAddresses: ['http://link.example', 'https://link.example/pair', 'https://link.example/?a', 'https://a@link.example', ''],
+      badAddresses,
       room: [
         { roster: '289, moved', room: true },
         { roster: '290, moved', room: false },

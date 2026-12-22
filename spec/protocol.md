@@ -7,6 +7,9 @@ by member id and never sees content.
 This document is the wire specification. Every implementation (the Go relay, the TypeScript
 client, and any later client) must follow it exactly and pass the vectors in `spec/vectors/`.
 
+Section 13 says how Link is made safe from a quantum computer. It is not built yet: sections 1 to
+12 are what every implementation does today, and are not safe from one.
+
 Notation: `||` is concatenation. `u32be(x)`, `u64be(x)` are big-endian unsigned integers.
 `lenStr(s)` is `u32be(byte length of the UTF-8 encoding) || UTF-8 bytes`. `b64u` is base64url
 without padding. `b32` is RFC 4648 base32, lowercase, without padding.
@@ -926,3 +929,897 @@ mixed-order keys and `R`, `S >= L`, and the order-4 forgery; placing a network
 placed version 2, placings at other relay URLs, and placings refused); pairing parameters
 (`pairing.params`: built, wrapped as a pairing link and as an https fragment, a non-ASCII relay,
 and cases a reader takes or refuses). Every implementation runs all that apply to it.
+
+## 13. Quantum safety
+
+A quantum computer of sufficient size breaks X25519, Ed25519 and P-256: it computes the private
+key from the public one. ChaCha20-Poly1305, SHA-256 and HKDF with 256-bit keys stand. This
+section says how Link stops resting on the first three alone. It is written to be built from,
+and **no client or relay does any of it yet**: until they do, sections 1 to 12 describe what
+runs. Where this section and an earlier one differ, this one holds for an implementation of it.
+
+An implementation of this section is called **new** below, one of sections 1 to 12 alone **old**.
+An attacker who has such a computer is called a **quantum attacker**. TLS certificates are
+classical, so one who is on the way between a member and its relay can also pose as that relay.
+
+The rule throughout is *both, never either*: every key agreement mixes X25519 with ML-KEM-768,
+and every identity the roster has recorded (13.3) is proven with the existing key and an ML-DSA-65
+key. An attacker must break both. There is no negotiation: nothing a peer or a relay sends, or
+fails to send, makes a new member do less than its signed roster asks for. What this does not
+protect, the crossing from the old way above all, is in 13.9.
+
+### 13.1 Primitives added
+
+| Use | Primitive | Sizes in bytes |
+|---|---|---|
+| Key agreement, beside X25519 | ML-KEM-768 (FIPS 203) | encapsulation key 1184, ciphertext 1088, shared secret 32 |
+| Signatures, beside Ed25519 | ML-DSA-65 (FIPS 204), pure, not HashML-DSA | public key 1952, signature 3309, key seed 32 |
+| Sessions | `Noise_IKpsk2_25519_ChaChaPoly_SHA256`, Noise revision 34 | |
+| Pairing | `Noise_NNpsk2_25519_ChaChaPoly_SHA256`, Noise revision 34 | |
+
+- **ML-KEM.** A key pair is made for one handshake, used for one decapsulation and erased,
+  whatever the outcome. The side that encapsulates first checks the encapsulation key as FIPS 203
+  section 7.2 says (its length, and that every coefficient is below q), and the side that
+  decapsulates checks the ciphertext's length (section 7.3). Decapsulation reports no other
+  error: a wrong ciphertext yields a wrong secret, and the handshake then fails to decrypt.
+- **ML-DSA.** Signing and verifying are FIPS 204 Algorithms 2 and 3 with the context string each
+  use below names (ASCII, no terminator). Signing SHOULD be hedged (fresh `rnd`), which FIPS 204
+  makes the default; vectors use the deterministic variant (`rnd` of 32 zero bytes). A verifier
+  accepts both, since it cannot tell them apart. A key or signature of another length is refused
+  before anything else.
+- **Both signatures.** Where this section asks for two signatures, a verifier requires both, and
+  says only that verification failed, not which.
+- X25519 still fails on an all-zero result, and Ed25519 is still verified as section 1 says.
+
+New labels begin `frontier-link/2/`. The routed frame version (section 6) and `version` in
+`hello` stay `1`, because old relays and clients refuse any other.
+
+### 13.2 Keys and ids
+
+All new long-term keys derive from the seeds that exist, so no member and no network has a new
+secret to store, back up or hand over:
+
+- `mldsaSeed = HKDF-SHA256(ikm = seed, salt = empty, info = "frontier-link/2/ml-dsa-65", L = 32)`.
+- `networkMldsaSeed = HKDF-SHA256(ikm = network seed, salt = empty, info = "frontier-link/2/network-ml-dsa-65", L = 32)`.
+- Each is the seed ξ of FIPS 204's ML-DSA.KeyGen_internal (Algorithm 6) for ML-DSA-65.
+- The **pq digest** of an ML-DSA public key is
+  `SHA-256(UTF-8("frontier-link/2/pq-key") || public key)`, 32 bytes.
+
+Breaking a member's X25519 or Ed25519 key yields an output of HKDF, or a hash of one, not the
+seed, and so says nothing of its ML-DSA key.
+
+**Ids do not change.** A node id is still derived from the Ed25519 key and a network id from the
+Ed25519 network key. An id is a name, not a proof: what binds a member's id to its ML-DSA key is
+the roster, which lists the key's pq digest in that member's entry and is signed by the network's
+two keys (13.3). How a member's key gets there is pairing (13.7), admission (13.8) or, for a
+member that was there before, enrolment (13.5).
+
+### 13.3 The roster
+
+A roster gains three fields. They are fields an old implementation does not know, which section 3
+already has it ignore while the signature covers them; an old client or relay therefore takes a
+new roster for valid, as long as it is handed the whole of it (13.6 has the case where it is not).
+
+```json
+{
+  "network": "...", "version": 13, "issuedAt": 1790000000000, "relay": "...",
+  "networkKey": "<b64u>",
+  "networkKeyPq": "<b64u, 1952 bytes: the network's ML-DSA public key>",
+  "primary": "<node id>",
+  "members": [
+    { "id": "<node id>", "ed25519": "<b64u>", "x25519": "<b64u>", "pq": "<b64u, the 32-byte pq digest>" }
+  ],
+  "signaturePq": "<b64u, 3309 bytes>",
+  "signature": "<b64u>"
+}
+```
+
+- `signaturePq` = ML-DSA by the network's ML-DSA key, context `frontier-link/2/roster`, over
+  `JCS(roster with the "signature" and "signaturePq" members removed)`.
+- `signature` is exactly section 3's, over the roster without `signature` alone. It is made
+  second and covers `signaturePq`.
+- A member with a `pq` is **recorded**. One without is **unrecorded**: it was a member before the
+  network moved and has not enrolled (13.5). Only a moved roster, next, records anyone: a `pq` in
+  an unmoved one means nothing, for a classical key alone vouches for it.
+- **Moved.** A roster with `networkKeyPq` is a **moved** roster, and a network whose roster is one
+  has moved. A roster with neither `networkKeyPq` nor `signaturePq` is an unmoved one, valid by
+  section 3 alone. To a new implementation a moved roster is valid only if it is valid by section
+  3 and by the **pq rules**: `networkKeyPq` and `signaturePq` are both there, each of its length;
+  `signaturePq` verifies; every `pq` is 32 bytes; and the primary's entry has a `pq`. `signature`
+  is verified first, so nobody without a roster the network key signed can cause the second
+  verification.
+- **The anchor.** A new client keeps the last moved roster it accepted or signed, whole, as a
+  value of its own: its **anchor**. Its `networkKeyPq` is the network's second pinned key, beside
+  `networkKey`: a newcomer pins it from the roster pairing gives it, a member paired before from
+  the first moved roster it accepts, and a node that holds the network seed derives it instead.
+  From then on the client accepts only moved rosters with that same `networkKeyPq`. The client's
+  API hands the anchor to its application apart from the roster of sections 3 to 8, and the
+  application stores it under a name of its own, before the roster is acted on: an old build put
+  back for a while writes over the roster it knows and leaves the anchor alone.
+- **Starting.** A client given an anchor and a stored roster of the same network starts on the
+  newer of the two if the stored one is a valid moved roster with the anchor's `networkKeyPq` (an
+  old build may have taken it, whole, while it ran), and that one is its anchor from then on. Any
+  other stored roster it does not believe: an old build may have taken it on a classical signature
+  alone. A member then starts on the anchor; so does a primary, which has a rule of its own for
+  what the stored roster changed (13.6). An anchor of another network is ignored. What a node does
+  whose stored roster is not valid, and that has no anchor, is in 13.8.
+- **Every roster a new primary signs is moved.** Whatever the change (a member added, removed or
+  recorded, a claim of the primary), it adds `networkKeyPq`, `signaturePq` and its own `pq` where
+  they are absent. It keeps every other `pq` of a moved roster, and leaves out every `pq` an
+  unmoved one carries: those members enrol. A new node that is the primary and holds a roster that
+  is not moved, or has not its own `pq`, signs the next version for that alone when it starts, and
+  publishes it. That is all there is to **moving a network**. There are two exceptions: a network
+  too big to move, below, and placing.
+- **Placing** (section 3.2) still changes `relay` alone, since it has no identity to record: a
+  moved roster is signed with both keys, an unmoved one with one, and is moved when its primary
+  starts. A network a new client creates is moved from version 1.
+- A new primary never changes or removes a `pq` its anchor has: a member whose key must change is
+  revoked and paired again. It never adds an unrecorded member, with one exception: a member an old
+  build added while it ran in the primary's place, once a person has confirmed it (13.6).
+- **Size.** A valid roster is still at most 65000 bytes, for an old member must accept it, and it
+  must fit one session message. What a new primary may add to is less: the limit is on the
+  roster's **full size**, its JCS length counted
+  - with `networkKeyPq`, `signaturePq` and `signature`, and with a `pq` in every entry, whether or
+    not they are there yet;
+  - with `version` and `issuedAt` at 16 digits each, and `relay` at its length in bytes but no less
+    than 213, whether the network is placed or not.
+
+  A new primary adds a member, by pairing, by admission or when it creates the network, only if the
+  next roster's full size is at most **65000 bytes**. The limit is a size and not a count, so that
+  every implementation applies it alike whatever other fields the roster carries. A roster with no
+  field but this document's has a full size of `7367 + max(relay, 213) + 198 × members`, so with a
+  relay URL of up to 213 bytes, or none yet, it holds **290 members** (section 3's held about 440
+  members). Counting what is not there yet is what makes sure that no later enrolment or version
+  number takes the roster over, nor a placing at a URL of up to 213 bytes. A placing at a longer
+  one that takes the full size past 65000 bytes is refused, `roster-full`; the network stays
+  unplaced, and can be placed at a shorter one. A network already above the limit, below, is placed
+  as long as the roster itself stays within 65000. (Full ML-DSA keys in the entries, at 2603
+  characters each, would leave room for about 20, which is why an entry carries a digest and the
+  key itself travels in the handshake.)
+- **Past the limit** the primary refuses as section 3 has it refuse, with the error
+  **`roster-full`**: to its application when it asks for a pairing code, an admission or a new
+  network, and to a newcomer whose code was opened while there was still room, as 13.7 says.
+- **A network already above the limit** (an old primary may have taken it to about 440) cannot
+  move until members are removed. Its new primary tells its application so when it starts,
+  `roster-full` with how many must go, and signs what it must (a revocation, a placing, a claim)
+  unmoved, as section 3 has it, until the first roster whose full size fits: that one is moved.
+  Meanwhile nobody can join, nobody enrols, no member is recorded, and a new member's proof of who
+  it is rests on classical keys (13.4). The members stay paired, but its new members and its old
+  ones cannot open ordinary sessions with each other (13.6). There is no other way round: an
+  installation is one person's devices, and none is expected near this size.
+
+### 13.4 Sessions
+
+One new handshake replaces section 7.1's. It is Noise IK with an ephemeral ML-KEM exchange fed in
+as Noise's pre-shared key, and an ML-DSA signature on each message. Stamps, indices, roster
+versions, transport and session messages are as in section 7, but for what is said here.
+
+```
+prologue = lenStr("frontier-link/2/session") || lenStr(network id) || suite (1 byte)
+           || initiator (16 raw bytes) || responder (16 raw bytes)
+           || u32be(initiator index) || ek
+psk      = HKDF-SHA256(ikm = K, salt = empty,
+                       info = UTF-8("frontier-link/2/session-psk") || SHA-256(ek || ct), L = 32)
+M1       = prologue || noise1
+M2       = M1 || u32be(responder index) || ct || noise2
+sig1     = ML-DSA by the initiator over M1, context "frontier-link/2/session-init"
+sig2     = ML-DSA by the responder over M2, context "frontier-link/2/session-resp"
+```
+
+`suite` is `0x02`. `ek` is the initiator's ephemeral encapsulation key, `ct` and `K` the ciphertext
+and secret the responder encapsulates to it. `initiator` and `responder` are node ids as raw bytes:
+each side puts its own, and for the other the peer its frame names. The Noise payloads are section
+7.1's: 16 bytes in message 1 (`u64be(roster version) || u64be(stamp)`), 8 in message 2. But here
+the 64 bits that carry the roster version carry two things: the top bit is set when the sender's
+roster is moved, and the low 63 are the version (at most 2^53 − 1, so the top bit is free).
+Whatever reads the version of a 13.4 handshake, the hints of section 7.4 included, takes the low 63
+bits alone. In JavaScript the bit is masked off while the value is still a `BigInt`: a `Number`
+made of all 64 bits has lost it among the rounded ones, and the version with it. The payloads of a
+handover session (13.6.1) are section 7.1's own, and never have the bit set: an old peer would read
+it as an enormous version.
+
+**handshake-init** (`0x01`), a body of exactly **6562** bytes:
+
+| Offset | Bytes | |
+|---|---|---|
+| 0 | 4 | `u32be(initiator index)` |
+| 4 | 1 | suite, `0x02` |
+| 5 | 1184 | `ek` |
+| 1189 | 112 | `noise1` (ephemeral 32, sealed static 48, sealed payload 32) |
+| 1301 | 1952 | the initiator's ML-DSA public key |
+| 3253 | 3309 | `sig1` |
+
+**handshake-resp** (`0x02`), a body of exactly **6414** bytes:
+
+| Offset | Bytes | |
+|---|---|---|
+| 0 | 4 | `u32be(responder index)` |
+| 4 | 4 | `u32be(initiator index)` |
+| 8 | 1 | suite, `0x02` |
+| 9 | 1088 | `ct` |
+| 1097 | 56 | `noise2` (ephemeral 32, sealed payload 24) |
+| 1153 | 1952 | the responder's ML-DSA public key |
+| 3105 | 3309 | `sig2` |
+
+An old init's body is exactly 116 bytes and an old resp's 64, so length alone tells old from new.
+A body of a right length with another suite, or of any other length, is malformed.
+
+**The responder**, on an init, in this order, stopping at the first failure:
+
+1. The length and suite. A malformed body is dropped unanswered and spends no budget: nothing was
+   computed for it. A body of 116 bytes is an old init (13.6), and goes no further here.
+2. The budgets of section 7.4, the sender's failure budget among them.
+3. It reads `noise1`, with the PSK not yet set (`IKpsk2` does not use it until the end of message
+   2). The static key must be the one its roster lists for the sender, as section 7.1 says, with
+   the same `refused`, reason `1`, and for an id off the roster the same hint (section 7.4).
+4. The payload's length, and the stamp. The stamp is not stored yet.
+5. The ML-DSA key: if the sender is recorded, its pq digest equals the entry's `pq`.
+6. `sig1`. It comes this late because it costs most, so ids off the roster never cause one.
+7. The encapsulation key check. Only now is the stamp stored, and the init accepted.
+8. It encapsulates, derives `psk`, writes `noise2` and signs.
+
+A failure at 3 to 7 by an id on the roster is a failed init (section 7.4): it is charged to that
+id's failure budget and changes nothing, and but for the `refused` of step 3 it is dropped
+unanswered. The stamp is stored after `sig1` because an attacker who has broken X25519 could
+otherwise raise it and shut the real member out; for an unrecorded member it still can (13.9).
+
+**The initiator**, on a resp: the length and suite; the index, against its handshake in progress
+with that peer; the responder's pq digest against its entry's `pq`, if recorded; `sig2`; then it
+decapsulates, derives `psk` and reads `noise2`, and checks that the responder is still on its
+roster with the static key it used. Any failure ends that handshake. The initiator's next attempt
+is a new one with new keys, never an old one.
+
+**An unrecorded peer** is given this handshake and no less: its key agreement is hybrid. Only its
+proof of who it is rests on X25519 alone, for there is nothing in the roster to hold its ML-DSA key
+against; its signature is verified under the key it sends all the same. What the session may then
+carry depends on the roster the side holds when the session opens. (A side that must first wait for
+its peer's roster, under *rosters first* below, goes by the roster it holds once the wait is over.)
+
+- **In an unmoved network** nobody is recorded, and a session carries what section 7.3 says. That
+  is today's trust in who a peer is, with better secrecy.
+- **In a moved network**, a session is **bare** while the side's own roster does not record both
+  itself and the peer. A bare session carries `roster-request`, `roster` and `enrol` (13.5), and
+  nothing else in either direction: a side sends no other session message on it, not even `credit`,
+  and one that arrives on it ends the session. Rosters prove themselves by their signatures, and an
+  enrolment is judged by the primary alone, so a peer that only claims to be the member gains no
+  message by it. This is what makes a stale roster harmless here: a member kept from the roster
+  that records a peer refuses that peer's messages; it does not take them from an impostor on the
+  peer's classical keys.
+- **From bare to whole.** When a side accepts a roster that records both, the session goes on, and
+  is bare no more, if the ML-DSA key the peer's handshake carried has the digest the roster gives;
+  with another digest it ends.
+- **Rosters first.** Two sides may hold different rosters when a session opens, and the one that is
+  behind would end it at the first `message`, which would be lost. So, on every session:
+  - *The side ahead.* A side whose roster is moved, and whose peer the handshake shows to hold an
+    older one, sends its roster on that session before its first `message` there. So does a side
+    that takes, while a session that was bare is open, the roster that records both. A session's
+    frames arrive in order, so the roster is there before what depends on it. This roster goes at
+    once, and is not held to section 7.4's one in 250 ms, nor left out because the same roster is
+    on its way by another session. It goes at most once on a session for each version, and only
+    when there is a `message` to send, so a peer cannot draw rosters by it.
+  - *The side behind.* A side whose own roster is unmoved, and whose peer shows a moved and newer
+    one, asks for it (section 7.1) and sends no `message` on the session until it has taken it. If
+    it has not come in 10 seconds the send fails `unrecorded`.
+
+  Nobody else waits. In an unmoved network neither side shows a moved roster; and a side whose own
+  roster is moved and records both needs no newer one to be understood, for no later roster takes a
+  `pq` away.
+- **A send to a peer that is unrecorded**, or by a member that is, opens the session, counts as a
+  hint (section 7.4: the primary is asked for its roster), and goes if a roster recording both
+  comes within 10 seconds. Otherwise it fails with an error of its own, `unrecorded`.
+- **With the primary away**, for minutes or for days, recorded members go on among themselves as
+  ever, for nothing here asks the primary anything about them. A member that is not recorded can
+  reach nobody until the primary is back to record it: every other member answers its handshake,
+  and exchanges rosters and nothing more. Its own sends fail `unrecorded`. It stays on the roster
+  and connected to the relay, and tries the primary as 13.5 says.
+- **At the move**, a session opened under an unmoved roster goes on as it was opened until it ends
+  or is rekeyed by section 7.2, about 10 minutes at most and the message then crossing it.
+
+A client tells its application, for each member, whether it is recorded.
+
+**Why these pieces.** No published standard defines a hybrid Noise IK. The Noise revision 34 text
+does define the PSK modifiers, and mixing a post-quantum secret in at that point is the use
+WireGuard's optional pre-shared key was made for. So the Noise part is unmodified and has public
+vectors, ML-KEM is used through its public interface alone, and what is new is the order they are
+called in. What holds it:
+
+- *Secrecy.* Transport keys come from a chaining key that has absorbed the X25519 results and
+  then `psk`. If X25519 falls, `psk` is still unknown; if ML-KEM falls, the chaining key is. That
+  asks HMAC-SHA256 to be a pseudorandom function keyed by either input (a dual PRF), which other
+  hybrid exchanges, and post-quantum versions of WireGuard and Noise, ask of it too.
+- *Binding.* `ek` is in the prologue and `ek` and `ct` in `psk`, both X25519 ephemerals are mixed
+  into the key (Noise section 9.2), and the suite, both ids, the initiator's index and the network
+  are in the prologue, which every sealed part of the handshake is checked against. The
+  responder's index is in what `sig2` covers. Changing any of them on the way makes the handshake
+  fail.
+- *Who it is.* X25519 static keys authenticate as in IK today. Each ML-DSA signature covers the
+  whole transcript so far, both ids included: the signed key exchange whose signatures name both
+  parties. For a recorded member, an attacker who has broken X25519 cannot make `sig1` or `sig2`;
+  one who has broken ML-DSA lacks the static keys.
+- *Forward secrecy.* Every handshake has fresh X25519 and ML-KEM keys, erased after it. Stealing
+  a seed later opens no recorded session, even with a quantum computer. A session lasts ten
+  minutes, as before.
+
+This is an argument, not a proof: no published proof covers this exact composition.
+
+#### 13.4.1 What handshakes cost, and how they are paced
+
+The two frames are 6580 and 6432 bytes, their headers included, against 134 and 82: with the
+WebSocket's own headers a handshake is 13028 bytes, where it was 230. The relay's
+control budget for one member (131072 bytes of burst, then 4096 a second, section 9) takes about 19
+of either frame at once ahead of shaping, then one every 1.6 seconds; beyond it they wait like
+data. A network at the public trickle rate, 16384 bytes a second, carries 1.25 handshakes a second
+if it carries nothing else. With section 7.1's 10 seconds for a message, 13 handshakes begun
+together there would begin to time out, and be begun again, with the bytes of the lost ones already
+charged. So, with `R` the `rateBps` in force (section 11):
+
+- **In flight.** While `R` > 0, a client has at most `max(1, ⌊5R / 13028⌋)` handshakes it began and
+  that are not yet answered, over all peers: 6 at the trickle rate, 402 at the public rate. One that
+  ends, however it ends, makes room for the next. Responses are never held back: each finishes a
+  handshake already paid for. `R` = 0 sets no bound.
+- **Queueing.** Further handshakes wait in the client, one place for each peer. A waiting one has
+  not been made: its keys, its stamp and its timeout begin when its turn comes, so a stamp is never
+  old for having waited. Sends to one peer keep their order, as they do behind any handshake.
+- **Order.** Handshakes that something waits for (a send, a rekey, an `enrol`, a `resign`, a
+  `roster-request`, and the push of a roster that removes a member) go in the order they were asked
+  for, ahead of those that only push another roster; but while both kinds wait, every fourth place
+  goes to the second kind, so that neither starves. A push whose peer meanwhile has a session or a
+  newer roster gives up its place.
+- **Timeout.** The initiator waits for the response 10 seconds from when the init has left its
+  socket's queue, and while `R` > 0 a further `2 × members × 13028 / R` seconds, `members` those on
+  its roster; at most 5 minutes in all, counted from when it handed the init to the socket. The
+  init has *left the queue* when the socket reports no more bytes unsent than were handed to it
+  after the init: in a browser, when `bufferedAmount` has fallen to that, looked at four times a
+  second while an init waits, or as often as the browser lets a hidden page. What the system or the
+  network still holds is not counted, since a browser cannot see it. A client whose socket reports
+  nothing of the kind counts from the handing over. The wait comes to 26 seconds for 10 members at
+  the trickle rate, and 10.2 at the public rate. A peer that is not connected is still answered
+  `unreachable` at once.
+- **After a timeout**, while `R` > 0, the next handshake to that peer waits: 1 second, doubled after
+  each further timeout up to 1 minute, each time a random part of it from a half to the whole, and
+  back to nothing once one completes. A send meanwhile waits for it.
+- **Rekeying.** The initiator starts the new handshake at a random moment from 9 to 10 minutes into
+  the session, not at 10, so that sessions opened together are not all renewed together. The old
+  session carries on meanwhile, as in section 7.2.
+
+The rates of section 7.4 stand. What remains: each client paces only itself, so many members
+beginning at once still queue at the relay, and on a network at its trickle rate a session can take
+from seconds to minutes to open. If 290 members all open one there, that is 231 seconds of
+everything the network may send, where it was 4; a send may fail by its application's own time
+limit first. For an installation of 10 it is 8 seconds, and within the relay's bursts.
+
+### 13.5 Enrolment
+
+An unrecorded member that runs a new client acquires its ML-DSA key by deriving it (13.2). It then
+tells the primary, in a new session message:
+
+| Type | Name | Rest |
+|---|---|---|
+| `0x06` | enrol | UTF-8 JSON `{"node":"<id>","key":"<b64u, 1952 bytes>","ts":1790000000000,"sig":"<b64u>","sigPq":"<b64u>"}`, sent to the primary |
+
+`sig` is Ed25519 and `sigPq` ML-DSA (context `frontier-link/2/enrol`), each by the member, over
+`lenStr("frontier-link/2/enrol") || lenStr(network) || lenStr(node) || key (1952 raw bytes) || u64be(ts)`.
+The Ed25519 signature is what ties the new key to the key the id is made from.
+
+- A member sends it when the roster it holds is moved and its own entry has no `pq`, over a session
+  of 13.4 with the primary, and again after 1 second, doubling to at most 10 minutes, until a
+  roster records it.
+- The primary accepts it only from that member's own session, only of 13.4, with `key` the ML-DSA
+  key that session's handshake carried, both signatures valid, `ts` within 5 minutes of its clock,
+  and the member unrecorded. It publishes a roster with that member's `pq`. It may gather the
+  enrolments of up to 2 seconds into one roster.
+- For a member already recorded with that key, it sends its roster. With another key, it refuses,
+  tells its application and changes nothing: otherwise whoever broke the classical keys could
+  replace the new one.
+- **Every enrolment is told.** An enrolment is taken on classical keys, so a quantum attacker who
+  gets there before the member can enrol a key of its own in the member's name, and the member then
+  leaves the list of the unrecorded, as if all were well. So the primary tells its application of
+  each one: the member, the key's pq digest and the time. The application keeps them where a person
+  sees them and can hold them against when each device was in fact updated. An enrolment of a
+  device nobody updated is that attack, and the answer to it is to revoke the member.
+- **A member that finds a `pq` in its own entry that is not its key's** has been enrolled by
+  someone else. It tells its application so, as an error of its own (`wrong-key`), and the person
+  at that device is told to have it revoked and pair it again. Until then it opens no session,
+  answers none and sends no `enrol`, since every peer would hold its key to the other's. The one
+  thing it goes on doing is to register: a new relay closes it `4007`, and it tries again as 13.8
+  says after a `4007`; an old relay lets it stay connected. Either way it takes any newer roster
+  the relay gives it, so that it learns that it was revoked.
+
+No member pairs again to cross, and none has a date to meet: a laptop that was away for a year is
+updated, enrols and goes on. Until then that one entry rests on classical keys. A primary therefore
+tells its application which members are unrecorded, and an application shows them, so that a person
+can revoke one that is not coming back. **A network has crossed when its roster is moved and has no
+unrecorded member.** For each member that holds that roster, or a later one, no proof of who a
+member is and no change of the roster then rests on a classical key alone; one that has yet to
+receive it is as it was before.
+
+### 13.6 Old members, old relays, and the way across
+
+A new member refuses the old way. It answers an old init from a member on its roster with
+`refused`, reason **`2`** (*your handshake is not one I accept; update*), within that id's init
+budget, and never starts an old handshake because a new one failed, timed out or was refused. The
+one exception is 13.6.1. An old init from an id off its roster it answers with reason `1`, unread,
+within that id's own budget, and takes for a hint (section 7.4).
+
+| | Old member | New member |
+|---|---|---|
+| **Old member** | as today | refused: the old side sees `refused`, reason 2; a new init sent to it is not read, and times out |
+| **New member** | refused, as above | the handshake of 13.4 |
+
+- **Old members stay on the roster.** They take new rosters for valid (13.3), stay registered at
+  the relay, and need only the update.
+- **Their applications must store a roster whole.** One that writes only the fields it knows
+  stores a moved roster without the new ones, and `signature` no longer verifies: an old build of it
+  runs until it next starts, and then cannot start on what it stored, or is closed `4008`. The
+  member is still on the roster, and is not to be paired again: its new build recovers as 13.8
+  says, through a new relay. But an old build in that state cannot be told of its update over
+  Link. Every application should therefore store rosters whole in a build that is out **before** any
+  primary of its networks is updated.
+- **The primary moves first.** Until it does, new members talk to one another as unrecorded, and
+  not to it. A new newcomer cannot pair with an old primary, nor an old newcomer with a new one
+  (13.7).
+- **Old relays** carry all of this: the frame types are the same, the bodies are never parsed,
+  registration's added fields are ignored, and pairing keeps to the 1024-byte limit. An old relay
+  does not check ML-DSA, and does not say what 13.8 has a new one say to a member it closes. **New
+  relays** serve old members as before. Relays and clients may therefore be updated in either
+  order; relays first is better, for the sake of 13.8 and of what a quantum attacker can do on an
+  old one (13.9).
+- **Going back: a member.** An old build put back on a recorded member still has its place on the
+  roster, but every new member refuses it (reason 2) and every new relay closes it `4007`, which it
+  retries, until the new build returns. That one starts as 13.3 says and goes on.
+- **Going back: a primary.** An old build put back on a primary can still sign rosters, but not
+  moved ones: it drops the new fields, or keeps a `signaturePq` that no longer verifies. New
+  members refuse those rosters and new relays set them aside (13.8), so nothing it does reaches a
+  new member: above all, **a revocation it signs is not one** there. The revoked member stays
+  connected to new relays and trusted by new members until the new build has returned and a person
+  has confirmed it, below. A new relay closes the old build itself `4007`, which it retries: until
+  the new build returns the network has no primary there.
+- **When the new build returns** to a primary, it has its anchor, and perhaps a stored roster that
+  is newer and not to be believed (13.3): the old build took rosters on a classical signature
+  alone, so what that one changed may be a person's doing or a quantum attacker's. If the stored
+  one is newer than the anchor and valid by section 3, the primary compares the two: ids added, ids
+  removed, another `relay`. (If it is not, the primary goes on from its anchor, and only numbers
+  its next roster above both.) For an id in both, the anchor's entry stands, whole, whatever the
+  stored one says, so that members that were recorded stay recorded though the old build dropped
+  the fields (the Rust client drops them all).
+  - *Nothing differs*, as when the old build only signed the roster anew: it signs the next roster
+    at once, from the anchor.
+  - *Something differs*: it signs **nothing** yet. It tells its application each difference, and
+    the application asks a person about each: was this device added, was that one removed, by you?
+    When all are answered, it signs one roster: the anchor's members, less the removals confirmed,
+    plus the additions confirmed, with the relay confirmed. An added member goes in with its `id`,
+    `ed25519` and `x25519` alone, without any `pq` it carried, and enrols. If the additions pass
+    13.3's limit, that answer is refused `roster-full`, and the person chooses again.
+
+  Either roster is moved, and numbered above both the anchor and the stored one. (A stored version
+  of 2^53 − 1 can only be forged; the next is then numbered above the anchor alone, and old members
+  and old relays that took the forged one can take no other.)
+- **Why it waits**, rather than signing the anchor at once and the rest later. An old member the
+  old build had paired would be missing from that first roster, closed `4008` for it, and lost for
+  good, though it was paired honestly; and a member the old build had rightly revoked would be
+  back, at old relays and among old members, until someone confirmed. Waiting leaves both as they
+  are: at an old relay the old build's roster goes on holding, and at a new one the anchor's.
+- **While it waits**, the primary runs on its anchor, registers with it, and holds sessions only
+  with ids that the anchor and the stored roster both list: it drops an init from any other id
+  unanswered. It enrols nobody, and a pairing code or an admission asked of it fails with an error
+  of its own, `unconfirmed`, that says what is waiting. A valid moved roster newer than both, with
+  the anchor's `networkKeyPq`, settles them if one arrives: another holder of the network seed
+  signed it.
+- **What it stores while it waits: nothing.** The client hands its application no roster to store,
+  neither its anchor nor any other, until the new one is signed or another has settled the
+  questions. The application would write it over the old build's stored roster; after a restart
+  nothing would differ any more, and the primary would sign from the anchor at once, which closes
+  the members the old build had honestly paired. So the questions outlast a restart: the anchor and
+  the stored roster are both still there, and are compared again. Answers already given are handed
+  to the application to store beside the anchor, with the version of the stored roster they are
+  about, and are given back at the start. For another stored roster (an old build ran again) they
+  count for nothing, and the application is told which they were, revocations above all, so that
+  they can be asked for again.
+- **Who leaves while it waits.** A revocation asked of the primary is taken as the answer for that
+  id: *removed*, whether the id is in the anchor, in the stored roster or in both. A `resign` is
+  taken the same way, when it is valid by section 7.3 and comes over a session that is not bare;
+  the member has signed it, so nobody else need confirm it. The primary ends its sessions with that
+  id and holds none from then on, and the member is off the roster that is signed when every
+  question is answered, at once if this was the last. Until then the member is still listed, at the
+  relay and with the others, and the primary says so to whoever asked: a revocation that waits has
+  not reached them. The member that resigned is not closed yet either, so its own call may end by
+  its timeout; the resignation stands.
+
+#### 13.6.1 Handover sessions
+
+A member may learn of its update only through Link: a Frontier Worker is told which build to run
+by its Host, over a session. A flat refusal would cut that Worker off from the one message that
+could bring it across. So a new client MAY hold a **handover session**: the handshake of section
+7.1, unchanged, under all of these rules.
+
+- **With whom.** Only with a member unrecorded in the roster it holds, and only if the application
+  has turned it on for that member. It is off by default. In a moved network only the primary
+  holds one, for it alone knows from its own signing who is recorded: another member might be going
+  by a stale roster.
+- **Who starts it.** Either side. The new one starts it by a call of its own, for a member it is
+  turned on for, and never as the outcome of another handshake. The old one knows nothing of it: its
+  ordinary old init, from such a member, is answered by section 7.1 as a handover instead of with
+  `refused`, reason 2.
+- **Kept apart.** The client's session indices come from one space, and each is marked with the
+  kind of its session, so a data frame finds its session by index alone and the kind with it. A
+  handshake in progress of each kind may exist with one peer, told apart by index, and a resp of
+  the other kind's length is dropped. An ordinary send never uses a handover session: it goes by
+  13.4, and fails as that does. The application sends over a handover by a call of its own, and
+  what arrives by one is marked. Both kinds count together toward section 7.3's bounds for a peer.
+  Stamps do not mix: the last stamp a handover's init carried is kept apart from the one 13.4
+  keeps, or whoever broke the member's X25519 key could raise it by an old init and shut the
+  member's new ones out.
+- **When it ends.** When a roster records the member or removes it, when the application turns it
+  off, and, for a member that is not the primary, when it takes a moved roster. The new side then
+  forgets the keys, sends one `reset` for the session, and answers further old inits with `refused`,
+  reason 2.
+- **What it is for.** To tell a member its update, and nothing else. Rosters may cross it.
+- **What it is worth.** Nothing against a quantum attacker, who can read what crosses it, now or
+  from a recording, and can also **forge** it both ways, posing as either side. An update told over
+  it must be checked by means outside Link: a build signed by its maker, with a key the member
+  already has, and no older than the one it runs. The member does nothing else on a handover's
+  word.
+
+It is a way to deliver an update, not a way to run a mixed installation.
+
+### 13.7 Pairing
+
+**The problem.** A pairing code of 8 characters holds 40 bits. That is safe only behind a
+password-authenticated exchange, which gives an attacker one guess for each attempt. No standard
+one resists a quantum computer. CPace (`draft-irtf-cfrg-cpace-21`) and OPAQUE (RFC 9807) rest on
+elliptic curves, as SPAKE2 does; CPace's own text claims only that each guess costs a discrete
+logarithm. The post-quantum proposal, `draft-vos-cfrg-pqpake-05` (21 December 2026), is an
+individual draft that no group has adopted, says that no protocol suitable for deployment exists,
+and needs an encoding of ML-KEM keys that the libraries of 13.10 do not offer.
+
+**The answer** is to make the code strong enough not to need one. With a shared secret that cannot
+be guessed, pairing is an ordinary key exchange authenticated by a pre-shared key, which is
+standard and rests on symmetric cryptography. The code becomes **25 characters** of section 5.1's
+alphabet, drawn uniformly at random: 125 bits, shown as `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX` and read
+with the same allowances. It is typed, scanned or pasted as before. An application can no longer
+choose a code, since one a person makes up could be guessed offline.
+
+Code ids, the 15 minutes, one node a code, five failed attempts, refusals and budgets stay as
+section 5 has them. The five attempts now bound work, not guessing.
+
+**Pairing parameters** are section 5.1's with `v=2` and a `c` of 25 characters. A new reader
+refuses `v=1` and an old one `v=2`, each at once, before it dials.
+
+```
+code     = the code in its canonical form: 25 characters of the alphabet, no hyphens, upper-case,
+           I and L already read as 1 and O as 0
+prologue = lenStr("frontier-link/2/pair") || lenStr(network id) || suite (1 byte, 0x02)
+           || code id (8 raw bytes) || ek
+psk      = HKDF-SHA256(ikm = K || UTF-8(code), salt = empty,
+                       info = UTF-8("frontier-link/2/pair-psk") || SHA-256(ek || ct), L = 32)
+```
+
+The newcomer is the initiator and makes `ek`; the primary encapsulates to it. Noise payloads in
+the two handshake messages are empty.
+
+| # | Direction | Message |
+|---|---|---|
+| P1 | newcomer → primary | `0x02 || ek (1184) || noise1 (48)`: exactly 1233 bytes |
+| P2 | primary → newcomer | `0x02 || ct (1088) || noise2 (48)`: exactly 1137 bytes |
+| P3 | newcomer → primary | the first Noise transport message: `{"ed25519":"<b64u>","x25519":"<b64u>","pq":"<b64u, the pq digest>"}` |
+| P4 | primary → newcomer | the first Noise transport message back: `{"roster":{ ... }}`, the roster as its JCS encoding, already including the newcomer; or `{"refused":"roster-full"}` |
+
+- P1 or P2 of another length, or whose first byte is not `0x02`, is malformed.
+- **Pieces.** P1 is over the 1024 bytes a relay takes from a newcomer in one frame. So the body of
+  every `pair` frame becomes `u8(flags) || bytes`, flag bit 0 set when more of the same message
+  follows and the other bits zero. The newcomer puts at most 1005 bytes in a piece (1024, less the
+  frame's header of 18 and the flags), and P1 is two frames. Every piece, the last included, carries
+  at least one byte. The primary takes at most 4096 bytes for one message, in at most 8 pieces, and
+  the newcomer at most 66000; anything else is malformed.
+- P2 opens only for the code, so the newcomer then knows the primary holds it. P3 opening tells the
+  primary the same of the newcomer. A P3 that does not open is a failed attempt, and so is any
+  malformed message, as in section 5.1.
+- **No room.** A primary opens no code when one more member would pass the limit of 13.3: its
+  application gets `roster-full`. If the room went between the code's opening and P3, the primary
+  answers P4 with `refused`, adds nobody, refunds the attempt and ends the channel; the code is not
+  used up. The newcomer's client fails with the same error, `roster-full`, and its application tells
+  the person joining that this network has no room for another device, and that one must be
+  removed from it first. A P4 with any other `refused` fails the pairing with that word.
+- After P4 with a roster all goes on as section 5.3 says after P6. The newcomer also requires the
+  roster to be moved, and its own entry to have the `pq` it sent. It pins both network keys, and the
+  roster is its anchor, in place of any it had.
+
+**Why it holds.** Without the code nobody can make a P2 or P3 that opens, whatever they do to the
+elliptic curve or to ML-KEM. An attacker may send a P1 and test codes offline against the P2 it
+draws, and has 15 minutes before the code is worthless. At 125 bits that is out of reach, and
+Grover's algorithm would still need some 2^62 steps one after another, which 15 minutes do not
+hold. A recording gives no guess to test unless X25519 and ML-KEM are both broken, so a code that
+leaks after it has lapsed opens nothing. What pairing carries is public keys and the roster; no
+private key is ever on the wire.
+
+**Set aside:** keeping 8 characters by running SPAKE2 inside an ML-KEM channel. It would stop
+someone who records now, but not one with a quantum computer who stands in the middle within the
+minute.
+
+### 13.8 Admission, registration and the relay
+
+- **Admission by public key** (section 5.4) takes the newcomer's pq digest beside its two keys.
+  Without it the primary refuses (`invalid`). The same goes for members named when a network is
+  created.
+- **Resigning** is unchanged. The primary takes a `resign` only inside that member's own session,
+  which 13.4 has already authenticated. An unrecorded member of a moved network enrols first.
+
+**Registering.** A new node adds two fields to `register`: `"key":"<b64u, 1952 bytes>"`, its ML-DSA
+public key, and `"sigPq":"<b64u>"`, ML-DSA (context `frontier-link/2/register`) over the same bytes
+as `sig`. It sends them to every relay. The message, at most 72309 bytes, stays within the 128
+KiB of section 4.
+
+**A new relay** lists `pq` in `hello`'s `features`, which tells a client what the relay does and
+changes nothing a client asks of a peer. It does as section 4.1 says, but for this:
+
+- *Step 1.* `key` without `sigPq` or the reverse, or either of a wrong length, is a shape error
+  (`4000`). A `register` with both may leave `roster` out (*without a roster*, below).
+- *Step 3* checks `sig` alone. `sigPq` waits until something depends on it, so a client that is
+  nobody's member costs the relay no ML-DSA verification.
+- *Step 5* is section 3's rules, as before (`4008`). Then, only if the presented roster is newer
+  than the relay's or the relay has none, it is held to 13.3's pq rules and, once the relay holds a
+  moved roster for the network, must itself be moved, with the same `networkKeyPq`. A roster that
+  is valid by section 3 and fails only this is **set aside**: it is never adopted, the relay's own
+  stays the effective roster, and nobody is closed on the strength of it. If the relay has no
+  roster of the network, it closes `4007`. (An old build put back on a primary signs such rosters,
+  13.6, and `4008` would stop it for good.)
+- *Step 7* judges by the effective roster, as ever: setting a roster aside admits nobody whom the
+  relay's own does not list. A node that only a roster set aside lists is closed `4007`, and any
+  other node not listed `4008`.
+- *After step 7*, before it admits the node or replaces its former connection, if the effective
+  roster records the node: `key` and `sigPq` must be there, the key's pq digest equal the entry's
+  `pq`, and `sigPq` verify (`4007`). For an unrecorded node `sigPq` proves nothing to the relay,
+  and is not checked.
+- *A pushed roster* that would be set aside is answered `bad_request` and closes nothing.
+- *The compact record* (section 9) keeps the digest of `networkKeyPq` and each member's `pq`. A
+  roster that would restore the full one must have the same.
+
+**Without a roster.** A new node whose stored roster is not valid, and that has no anchor (its
+application dropped the fields of a moved roster it did not know, 13.6), registers without one, at
+a relay that lists `pq`. The relay takes its own full roster of the network for the effective one,
+goes on from step 7 and answers `registered` with that roster; if it has none, or only a compact
+record, it closes `4007`, and the node tries again. At a relay that does not list `pq` the node
+does not register, and says why.
+
+The node has nothing the relay's roster must be newer than, so a hostile relay could give it any
+genuine one, from before it joined, or from before others were revoked. So it takes the roster only
+if all of these hold:
+
+- it is a valid moved roster (13.3), as the node's own was before it lost its fields; its `network`
+  is the node's, and its `networkKey` the one the node has stored;
+- it lists the node, with the node's own `ed25519` and `x25519`;
+- its version is no lower than the one the node's stored roster gives, if that can be read: the
+  copy is damaged for a signature, but its number is the node's own;
+- for a node that holds the network seed, its `networkKeyPq` is the one that seed derives.
+
+The roster it takes is its anchor. A node whose stored version cannot be read takes the first that
+passes the rest, and may so be given an old one; it takes any newer after it as ever. A node that
+holds the network seed must not sign from an old one, which would bring back members it had
+revoked: without a version of its own to go by, it signs nothing until its application has shown a
+person the members the roster lists, and had them confirmed (`unconfirmed`, as in 13.6).
+
+A roster that fails any of these **proves nothing, and one that does not list the node is no
+exception**: the node does not enter `revoked` on it. It closes the connection, tells its
+application what it was given, and tries again with the waits of a `4008`, below. A bare `4008` it
+treats the same. So a node that lost its roster and was meanwhile removed is not told for certain:
+it stays *unproven* until its person removes it.
+
+**Telling a member why it is closed.** A close code is a bare number, and proves nothing. Before a
+new relay closes a node whose `register` had a `key`, it sends it, where it can, what does:
+
+- before `4008`, to a node that the roster it presented lists, or that was registered:
+  `{"type":"roster","roster":{ ... }}`, the effective roster, if the relay holds it in full. (So a
+  removed member sees the ids and public keys of those who joined up to then; no secret is among
+  them. A node that registered without a roster has shown no sign of ever having been a member, and
+  is sent none.)
+- before `4005`, if the `register` that replaces it had a `sigPq`:
+  `{"type":"replaced","challenge":"<b64u>","ts":1790000000000,"sigPq":"<b64u>"}`, that `register`'s
+  own.
+
+And a new primary that removes a member sends it the new roster over the session it has with it, if
+any, before it pushes the roster to the relay, so that a member connected at the time is told
+through an old relay too, though the close may overtake it.
+
+**What a new client makes of a close.** Section 11 has `4008` and `4005` end a member for good. To
+a new client neither does by itself, since whoever poses as the relay can send them:
+
+- It enters **`revoked`** only when it accepts a roster (13.3: newer than the one it holds, and
+  against both pinned keys once it has them) that does not list it, wherever that comes from; or on
+  a `4008` that follows a `resign` it sent itself.
+- It enters **`replaced`** only on a `replaced` message whose `sigPq` verifies under its *own*
+  ML-DSA key, over its own network, id and origin with the `challenge` and `ts` given, where `ts`
+  is later than every `ts` it has itself registered with, and at most 10 minutes ahead of its
+  clock. Only another holder of its seed can have made that. It then stops, as section 11 says. The
+  greatest `ts` it has registered with is kept beside the anchor, through the same API, and stored
+  before the `register` goes out, never lowered: otherwise a registration of its own, recorded
+  before its clock was set back and it restarted, would pass for a copy's. It compares with the
+  greatest it read when it started or used since, not with what is stored now, for a copy in
+  another tab may share the store. A client that cannot store it takes no `replaced` for proof. If
+  a clock once ran ahead, a real copy goes unproven until time has passed that `ts`, which costs a
+  wait of 10 minutes at a time and no more.
+- **Otherwise** it is `disconnected`, tells its application what the relay said and that it is not
+  proven, and tries again: after `4008`, in 10 seconds, doubled each time up to 10 minutes; after
+  `4005`, in 10 minutes; after `4007`, as section 11 says but doubled up to 1 minute. These waits
+  start over only once it has been registered for 10 minutes. An application may have it try at once
+  when a person asks, or stop it for reasons of its own (a page that knows it was opened again in
+  another tab).
+
+So a member truly removed is told by proof at a new relay, if it still has a roster to show, or
+while connected to its primary. One removed while it was away, in a network on an old relay, never
+gets that proof: it registers in vain every 10 minutes, which costs the network nothing, for it is
+not charged, and shows its person *the relay says this device was removed, unproven*, until they
+remove it. Two copies of one identity settle it at once if both are new and the relay is. If the
+relay or the newer copy is old, the older copy comes back after 10 minutes and takes the
+connection, and an old copy stops for good at that: running two live copies of an identity remains
+a mistake (section 11).
+
+### 13.9 What is not protected
+
+- **What was recorded before.** Sessions made the old way can be opened once a large enough
+  quantum computer exists. Nothing done now changes that.
+- **Who talks to whom.** The relay sees ids, sizes and times. So does anyone who can open the TLS
+  around it: that TLS is hybrid only where both ends' libraries make it so, and its certificates
+  are classical. Rosters given to the relay and registrations are inside that TLS alone. They hold
+  public keys, ids and the relay's address, and no secret. Link's secrecy never rests on TLS.
+- **The first message of a handshake.** `noise1` is sealed under X25519 alone. It holds the
+  initiator's public key, a roster version and a time.
+- **The crossing itself.** Until a member is recorded, its entry rests on classical keys: a quantum
+  attacker can enrol its own key for it (13.5 is how that is noticed, not how it is stopped), can
+  raise the stamp a responder keeps for it, and in an unmoved network can take its place in any
+  session. A member paired before pins `networkKeyPq` on the word of an Ed25519 signature, and in
+  an unmoved network accepts any roster on that word: whoever forges one can give it a false
+  network, or revoke it for good. This holds for each member until it itself has a roster that
+  records it and its peers; one kept from the moved roster is still where it was before. An old
+  build put back on a member or a primary is open to the same while it runs; what it took on a
+  primary goes no further than a person lets it (13.6), so an attacker's member confirmed by
+  mistake is a member. In an unmoved network a forged roster of the highest version leaves none
+  that could follow it: a primary that took it cannot move the network, and the way out is a new
+  network. A client that loses its anchor is back before the crossing: it pins again on a classical
+  signature, and a primary that does has every member enrol again. That is why the crossing should
+  be done early, unrecorded members seen or revoked, and the anchor stored with the same care as
+  the roster.
+- **A withheld roster.** Whoever controls a member's relay connection can keep newer rosters from
+  it, as a relay always could. It then goes on trusting a member that was revoked, and a former
+  primary goes on taking itself for the primary, until one gets through.
+- **Handover sessions** (13.6.1), wholly.
+- **Denial of service.** It takes less than before: a quantum attacker on the way to the relay can
+  pose as it, and close, drop and delay as a relay can. A new client gets over that by itself: it
+  lasts as long as the attacker keeps it up, and up to 10 minutes more. (A forged roster is another
+  matter: *the crossing itself*, above.) An old client stops for good at one forged `4008` or
+  `4005`, as it does today at a hostile relay's. An attacker who breaks a member's Ed25519 key can
+  also register in its place at an old relay, or at a new one while the member is unrecorded, and
+  cut it off for 10 minutes each time.
+- **A relay's roster cache.** At an old relay, or at a new one that holds no moved roster of the
+  network (it pins nothing across a restart, nor once it has forgotten the network), a quantum
+  attacker who has broken the network's Ed25519 key can put a false roster first. The network's
+  members are then kept off that relay for as long as it holds it, which is while anyone is
+  connected under it and up to `LINK_NETWORK_TTL` after; the way out is for that relay to restart,
+  or the network to move to another. New members do not believe the false roster once they have
+  pinned; old ones do, and those it leaves out stop for good.
+- **A stolen device or seed.** It is that member, or that network, whatever the cryptography.
+- **Deniability.** Today's handshake leaves no proof that a member took part. A signed one does:
+  a peer can show others that a member shook hands with it at a given time, though nothing of what
+  was said. This is a loss, accepted for signatures that need no further keys.
+- **Side channels in a browser.** The TypeScript library claims no constant time, for ML-DSA
+  signing least of all, and JavaScript gives no means to it.
+
+### 13.10 Libraries
+
+As found on 22 December 2026. "Reviewed" is said only where a review was found.
+
+| | ML-KEM-768 | ML-DSA-65 | State |
+|---|---|---|---|
+| Go | `crypto/mlkem`, standard library since Go 1.24 | `crypto/mldsa`, standard library since Go 1.27 | ML-KEM was in Trail of Bits' audit of Go's cryptography (2025). ML-DSA came after it; no independent audit found. Both modules are on Go 1.27.1 |
+| Rust | `aws-lc-rs` 1.20.0 | `aws-lc-rs` 1.20.0, which signs from a seed and with a context | AWS's maintained library over AWS-LC; it needs a C compiler, as `ring`, which the crate already uses, does. It takes no ML-KEM key from its seed `d || z`, only the expanded 2400-byte key, lets nobody fix `m`, and signs hedged only: 13.11 allows for that. Pure Rust: `ml-kem` 0.3.8 and `ml-dsa` 0.1.3, which can do these, but whose own pages say they were never independently audited; advisories against `ml-dsa` were fixed before 0.1.0 |
+| TypeScript | `@noble/post-quantum` 0.8.0 | `@noble/post-quantum` 0.8.0 | Same author as the `@noble` packages in use. Audited by its author only (0.6.1, April 2026), and tested against NIST's vectors. No independent audit |
+
+Noise: Go's `github.com/flynn/noise` v1.1.0 has `IKpsk2` and `NNpsk2` and lets the PSK be set after
+message 1. The Rust and TypeScript engines are Link's own and gain one token: `psk` calls
+MixKeyAndHash, and in a PSK handshake every `e` is followed by MixKey of that public key (Noise
+sections 9.1 and 9.2).
+
+### 13.11 Vectors
+
+Each implementation passes all that apply to it, and each side checks the other's file, as in
+section 12. Existing vectors stay, for unmoved rosters and for the relay.
+
+Vectors are made with deterministic signatures, and give every random input: the X25519
+ephemeral keys; for ML-KEM the seed `d || z`, the expanded 2400-byte decapsulation key it makes, and
+`m`; and also every result in between, `ek`, `ct` and `K` among them. What a library cannot be made
+to do is replaced thus, and by nothing weaker:
+
+- no key from `d || z`: the expanded key is loaded, and used with the vector's `ek`;
+- no encapsulation with a given `m`: the responder's side is run with the vector's `ct` and `K` in
+  place of the library's answer, and the library's own encapsulation is checked by decapsulating
+  what it makes with the vector's key;
+- hedged signing only: the vector's signatures are verified, the implementation's own are verified
+  over the same bytes, and every byte that is not a signature is compared. Key generation from the
+  seed is compared in full.
+
+So an implementation keeps its handshake apart from where `ek`, `ct`, `K` and signatures come from.
+
+1. **Primitives.** NIST's ACVP cases for ML-KEM-768 and ML-DSA-65 that the library can run as
+   above, among them: an encapsulation key with a coefficient of q or more; a ciphertext of a wrong
+   length; an altered ciphertext and the secret implicit rejection gives; for ML-DSA a repeated or
+   unordered hint index, a response over its norm, a wrong length, a context that differs, and a
+   hedged signature.
+2. **Keys.** From a node seed and from a network seed: the ML-DSA seed, public key and pq digest,
+   beside the unchanged ids.
+3. **Rosters.** A moved roster with every member recorded and one with some unrecorded, each with
+   the bytes both signatures cover; one of exactly 65000 bytes and one over. Invalid: either
+   signature wrong; one of `networkKeyPq` and `signaturePq` alone; a `pq` of a wrong length; a
+   primary without a `pq`; `signaturePq` made over a roster that still had `signature`. Every valid
+   one is also run through the *old* clients and relay, which must accept it.
+4. **Full size.** The full size of an unplaced version 1, of an unmoved roster and of a moved one,
+   with no relay URL and with ones of 212, 213 and 214 bytes; adding the 290th member taken and the
+   291st refused `roster-full`; 290 members placed at a URL of 213 bytes, and at one of 214 refused
+   `roster-full`; an unmoved roster of 300 members, from which nine revocations are signed unmoved
+   and the tenth moved.
+5. **Acceptance.** Pinning at the first moved roster; then a newer unmoved roster, and one with
+   another `networkKeyPq`, both refused. A moving, before and after, of an unmoved roster with a
+   `pq` in an entry, which is left out. A member starting with an anchor beside a newer stored
+   roster: unmoved, on the anchor; moved with the same `networkKeyPq`, on the stored one, and
+   `revoked` if that does not list it. A primary returning to a stored roster that differs from the
+   anchor only in version and in lacking every `pq`, signed at once; and to one that adds a member
+   with a `pq`, removes one and has another `x25519` for a third, for which nothing is signed until
+   each is answered, with the roster signed for each answer; the same after a restart in the middle
+   of the wait, with one answer given and with none, where no roster has been handed over for
+   storing and the same questions stand; a revocation and a `resign` during the wait, each taken as
+   the answer for its id, and each signing at once when it is the last. A placing of a moved roster
+   and of an unmoved one.
+6. **Noise.** Public vectors for `IKpsk2` and `NNpsk2` with this suite.
+7. **Sessions.** One whole handshake: every input, `prologue`, `psk`, `M1`, `M2`, both frame
+   bodies, the handshake hash, both transport keys and the first message each way. Refused, with
+   the step that refuses, what is answered, whether the failure budget is spent and whether the
+   stamp was stored: a flipped byte in each field of each body; `ek` swapped with its own valid
+   signature; an init replayed to another responder or under another id; an ML-DSA key that does
+   not match `pq`; `sig1` under `sig2`'s context; an old init from a member (`refused` 2) and from
+   an id off the roster (`refused` 1); another suite; a body one byte short and one long.
+8. **Bare sessions.** A `message` on one ends it; a roster that records both makes it whole; one
+   that records the peer with another key ends it; the side ahead sends its roster before its first
+   `message`, within 250 ms of another roster to the same peer; the side behind waits, takes it and
+   sends; a hint and a push from a version with the top bit set, read by its low 63 bits; no wait
+   between two sides with unmoved rosters, nor for one whose moved roster records both; a send that
+   fails `unrecorded` with the primary away.
+9. **Enrolment.** The signed bytes and message; refused: either signature wrong, another key than
+   the handshake's, a member recorded with another key, a stale `ts`. A member whose own entry has
+   another's `pq`.
+10. **Pairing.** One whole exchange with its frames as cut; a wrong code, failing at P2 for the
+    newcomer and at P3 for the primary; P1 in one, two and three pieces; an empty piece, first and
+    last; P1 and P2 a byte short, a byte long and with another first byte; one over the limit; a P4
+    whose roster is not moved, and a P4 that refuses `roster-full`. The `psk` of a code typed in
+    lower case with `o`, `i` and `l`. Parameters `v=2`, a `v=1` refused, and codes of 24 and 26
+    characters refused.
+11. **Registration and closes.** The signed bytes; for the relay, each refusal of 13.8 with its
+    close code; a registration without the new fields taken for an unrecorded member and refused
+    for a recorded one; an unmoved roster, one with a `signaturePq` that does not verify and one
+    with another `networkKeyPq`, each presented and pushed against a moved one held, with nobody
+    closed; a node that only the roster set aside lists; a member the held roster has removed,
+    presenting an older one; one without a roster. For the client: a bare `4008` and a bare `4005`,
+    both retried; each with its proof, both final; a `replaced` made from the client's own earlier
+    registration, with its clock set back and a restart in between, not final. For a client without
+    a roster: one that lists it, taken; one from before it joined, one of a version below its
+    stored one and one with another key for it, none taken and none final; a holder of the network
+    seed that knows no version, signing nothing until confirmed.
+12. **Pacing**, on a clock of the test's: the handshakes in flight, their order, timeouts and waits
+    at `R` of 0, 16384 and 1048576.
+13. **The crossing**, in `test/`, against real old builds: an old network moved with nobody pairing
+    again; each cell of 13.6's table; a new client on an old relay and the reverse; a primary and a
+    member taken back to an old build and forward again, with everyone still recorded; the same
+    with a member paired and one revoked by the old build, each through an old relay and a new one,
+    before and after the answer; a stored roster stripped of its new fields; a handover from each
+    side, its payloads without the top bit, and its end; no old handshake ever sent to a recorded
+    member, whatever a hostile relay drops, forges or answers.
+
+### 13.12 Sources
+
+FIPS 203 and FIPS 204 (NIST, August 2024). RFC 10024, hybrid key agreement for TLS 1.3 (August
+2026). The Noise Protocol Framework, revision 34, sections 7 and 9. RFC 5869, HKDF.
+`draft-irtf-cfrg-cpace-21`, section 10.12; RFC 9807, OPAQUE; `draft-vos-cfrg-pqpake-05`. Backendal,
+Bellare, Günther and Scarlata, *When Messages are Keys: Is HMAC a dual-PRF?* (CRYPTO 2023).
+
+Three points where this section leaves a source's letter: FIPS 204 has ξ come fresh from an
+approved random generator, and here it is derived by HKDF from a seed that did; RFC 10024 joins
+its two secrets by concatenation inside TLS's own transcript, and says that its security does not
+carry over to other protocols by itself, so 13.4 makes its own argument; and an ML-DSA key is
+listed by digest rather than whole.

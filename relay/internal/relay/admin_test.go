@@ -230,7 +230,9 @@ func TestMetrics(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		m = get(t, admin.URL+"/metrics")
-		if strings.Contains(m, "link_connections{state=\"pending\"} 1\n") || time.Now().After(deadline) {
+		// The pending connection is counted, and the frame just sent read and charged.
+		if strings.Contains(m, "link_connections{state=\"pending\"} 1\n") && !strings.Contains(m, "link_origin_bytes_hour{origin=\"a.test\"} 0\n") ||
+			time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

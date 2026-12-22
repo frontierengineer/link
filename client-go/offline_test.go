@@ -137,9 +137,8 @@ func TestOfflineTheRelayGoingAwayMidSession(t *testing.T) {
 	eventually(t, "both to see the relay gone", func() bool {
 		return m.State() != StateConnected && p.State() != StateConnected
 	})
-	if countState(log, StateDisconnected) == 0 {
-		t.Fatalf("states %v", log.states())
-	}
+	// The event follows the state it tells of.
+	eventually(t, "the member to be told it is disconnected", func() bool { return countState(log, StateDisconnected) > 0 })
 	if err := p.Send(ctxT(t, 5*time.Second), m.ID(), []byte("lost")); CodeOf(err) == "" {
 		t.Fatalf("send: %v, want a link error", err)
 	}
